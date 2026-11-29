@@ -1,0 +1,28 @@
+name: sponsys
+prefix: SponSys
+version: '${version}'
+
+main: me.gergerapex1.sponsys.Sponsys
+api-version: '26.3'
+load: POSTWORLD
+softdepend: [LibertyBans, PlaceholderAPI, LuckPerms]
+
+# Javalin/Jetty is shaded into the jar by the Gradle Shadow plugin (see build.gradle.kts),
+# so no `libraries:` entry is needed. Shading avoids a second Kotlin stdlib being loaded
+# by Paper's library loader alongside the one bundled with this plugin.
+
+commands:
+  sponsor:
+    description: Main command for the Sponsorship & Trust system
+    aliases: [trust, vouch]
+    usage: /sponsor <gui|vouch|revoke|status|tree|code|web|penalize|setscore|graduate|reload>
+
+permissions:
+  trustsponsor.admin:
+    description: Allows staff to penalize players, modify trust scores, force graduations, manage whitelist and reload
+    default: op
+  trustsponsor.whitelist.bypass:
+    description: Allows players to bypass the website registration whitelist check
+    default: op
+
+authors: [ GerGerApex1 ]

@@ -1,0 +1,25 @@
+[versions]
+kotlin = "2.5.0-Beta2"
+
+paper-api = "26.3.build.+"
+minecraft = "26.3"
+
+javalin = "6.7.0"
+placeholderapi = "2.11.6"
+luckperms = "5.4"
+velocity-api = "3.4.0-SNAPSHOT"
+
+shadow = "9.6.1"
+run-task = "3.1.0"
+
+[libraries]
+paper-api = { module = "io.papermc.paper:paper-api", version.ref = "paper-api" }
+kotlin-stdlib = { module = "org.jetbrains.kotlin:kotlin-stdlib-jdk8", version.ref = "kotlin" }
+javalin = { module = "io.javalin:javalin", version.ref = "javalin" }
+placeholderapi = { module = "me.clip:placeholderapi", version.ref = "placeholderapi" }
+luckperms = { module = "net.luckperms:api", version.ref = "luckperms" }
+velocity-api = { module = "com.velocitypowered:velocity-api", version.ref = "velocity-api" }
+
+[plugins]
+shadow = { id = "com.gradleup.shadow", version.ref = "shadow" }
+run-paper = { id = "xyz.jpenilla.run-paper", version.ref = "run-task" }

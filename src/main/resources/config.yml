@@ -1,0 +1,244 @@
+# ============================================================
+#  TrustSponsor - Chain-of-Trust & Player Sponsorship
+# ============================================================
+
+settings:
+  # Players below this score are "Unverified" (cannot build, use buckets, fire or TNT).
+  member-threshold: 20
+  # Minimum score required to vouch for others (in-game or via web referral code).
+  sponsor-threshold: 50
+  # Clean playtime (minutes) required for a sponsee to graduate.
+  graduation-playtime-minutes: 1200
+
+  # Console commands run on trust changes. %player% = affected player. Leave empty to disable.
+  commands:
+    on-vouch: ""      # e.g. "lp user %player% parent add member"
+    on-demote: ""     # e.g. "lp user %player% parent remove member"
+
+  # Collateral penalties. sponsee-penalty is deducted from the offender, sponsor-collateral
+  # from their sponsor (only 25% of it if the sponsee had already GRADUATED).
+  # If `command` is set it replaces the built-in enforcement. Placeholders: %player% %reason% %sponsor%
+  penalties:
+    WARN:
+      sponsee-penalty: 10
+      sponsor-collateral: 5
+      command: ""
+    TEMPBAN:
+      sponsee-penalty: 30
+      sponsor-collateral: 25
+      ban-duration-minutes: 4320   # 3 days (built-in profile ban)
+      command: ""                  # e.g. "tempban %player% 3d %reason%"
+    PERMBAN:
+      sponsee-penalty: 100
+      sponsor-collateral: 50
+      command: ""                  # e.g. "ban %player% %reason%"
+
+  database:
+    url: ""
+    username: ""
+    password: ""
+
+# ============================================================
+#  Whitelist Settings
+# ============================================================
+whitelist:
+  # When true, players must register on the website to join the server.
+  # Unregistered players are kicked at login with a registration link.
+  enabled: true
+
+  # If true, players MUST have a valid sponsor referral code to register on the website (invite-only).
+  # If false, anyone can register on the website to get whitelisted (referral code is optional).
+  require-referral: false
+
+  # Synchronize with Paper/Bukkit's native whitelist (server.properties white-list).
+  sync-bukkit-whitelist: true
+
+  # Kick message shown to unwhitelisted players trying to connect.
+  # Supports MiniMessage formatting and placeholders: <url> (web.public-url), <player>
+  kick-message: "<red><bold>You are not whitelisted on this server!</bold></red><newline><newline><yellow>You must register on our website first to be whitelisted:</yellow><newline><aqua><url></aqua>"
+
+web:
+  enabled: true
+  # Interface to bind. Use 127.0.0.1 when running behind a reverse proxy (nginx / Caddy).
+  host: "0.0.0.0"
+  port: 8080
+  # Public URL players use to reach the dashboard (shown in-game). Leave empty to hide.
+  public-url: "http://localhost:8080"
+  # Shown on the website.
+  server-name: "My Minecraft Server"
+  server-address: "play.example.com"
+  # Bearer token for /api/admin/*. A strong random token is generated on first start.
+  admin-token: "CHANGE_ME"
+  # Unredeemed web referrals expire (and release the sponsor's reserved slot) after N days.
+  referral-expiry-days: 7
+
+  mojang-lookup: true  # Resolve registrations to a Mojang UUID (automatically skipped on offline-mode servers).
+  # Set true ONLY behind a reverse proxy that sets X-Forwarded-For (used for rate limiting).
+  trust-proxy-headers: false
+  # Copy index.html to plugins/sponsys/web/ so you can customise it (the copy then takes priority).
+  export-index-html: false
+
+# ============================================================
+#  LibertyBans Integration
+# ============================================================
+# Compatible when LibertyBans is installed on the backend server,
+# on the proxy (Velocity / BungeeCord), or both!
+libertybans:
+  # Enable LibertyBans integration
+  enabled: true
+
+  # Hook into LibertyBans API if installed on this Paper backend server.
+  # Automatically listens for punishments and applies collateral penalties to sponsors.
+  hook-api: true
+
+  # If true, when /sponsor penalize is used, LibertyBans enforces the punishment.
+  enforce-via-libertybans: true
+
+  # Punishment type mapping: maps LibertyBans actions to Sponsys penalty severities.
+  # Severities: WARN, TEMPBAN, PERMBAN, NONE
+  punishment-mapping:
+    BAN_PERMANENT: PERMBAN
+    BAN_TEMPORARY: TEMPBAN
+    MUTE_PERMANENT: WARN
+    MUTE_TEMPORARY: WARN
+    WARN: WARN
+    KICK: NONE
+
+  # Proxy-only mode (when LibertyBans is installed ONLY on the proxy):
+  proxy-mode:
+    # Commands executed from backend console when /sponsor penalize is run.
+    # Placeholders: %player%, %reason%, %duration_minutes%
+    commands:
+      WARN: "warn %player% %reason%"
+      TEMPBAN: "tempban %player% %duration_minutes%m %reason%"
+      PERMBAN: "ban %player% %reason%"
+    # Forward a kick packet to the proxy via the BungeeCord plugin messaging channel.
+    kick-via-bungeecord: true
+
+  # Database Synchronization:
+  # If LibertyBans runs on the proxy and connects to a shared MySQL / MariaDB database,
+  # Sponsys can poll the punishments table to detect proxy punishments and penalize sponsors.
+  database-sync:
+    # Set to true to poll the shared MySQL/MariaDB database for proxy-enacted punishments
+    enabled: false
+    # Poll interval in seconds
+    interval-seconds: 30
+    # Table prefix (LibertyBans default: libertybans_)
+    table-prefix: "libertybans_"
+    # Optional separate JDBC connection (leave empty to reuse Sponsys MySQL database from settings.database)
+    url: ""
+    username: ""
+    password: ""
+
+# ============================================================
+#  LuckPerms Integration
+# ============================================================
+luckperms:
+  # Enable LuckPerms integration
+  enabled: true
+
+  # Register LuckPerms dynamic contexts:
+  # - sponsys:tier (unverified, member, sponsor, elder)
+  # - sponsys:trust_score (e.g. 25)
+  # - sponsys:sponsored (true / false)
+  # - sponsys:graduated (true / false)
+  register-contexts: true
+
+  # Automatically synchronize player LuckPerms parent groups based on their trust tier.
+  # When a player changes tiers, old tier groups are removed and the new tier group is added.
+  group-sync:
+    # Set to true to automatically assign groups based on trust tier
+    enabled: false
+    # Sync group when player joins the server
+    sync-on-join: true
+    # Mapping of trust tier names to LuckPerms group names.
+    # Leave empty ("") to disable group assignment for that specific tier.
+    tiers:
+      UNVERIFIED: "unverified"
+      MEMBER: "member"
+      SPONSOR: "sponsor"
+      ELDER: "elder"
+
+# ============================================================
+#  Velocity & Limbo Integration
+# ============================================================
+# Drop the SAME sponsys.jar into your Velocity proxy's plugins/ folder AND your main Paper server's plugins/ folder!
+# When a player is not whitelisted on the main server, they are sent to your Limbo server
+# and automatically connected to the main server as soon as they become whitelisted.
+velocity:
+  # Enable Velocity & Limbo integration
+  enabled: true
+
+  # The name of your main server as defined in velocity.toml [servers]
+  main-server: "main"
+
+  # The name of your limbo server as defined in velocity.toml [servers]
+  limbo-server: "limbo"
+
+  # Additional backend servers in velocity.toml that also require being whitelisted (optional)
+  protected-servers: []
+
+  # If main-server is not found by exact name in velocity.toml, automatically pick the first non-limbo server
+  auto-detect-main-server: true
+
+  # If a whitelisted player connects to Limbo first (e.g. velocity.toml try = ["limbo"]), forward them to main-server
+  auto-forward-from-limbo: true
+
+  # How Velocity checks if a player is whitelisted on the main server:
+  # - "API": Queries the Sponsys Web API on the main server (recommended; works with SQLite or MySQL!)
+  # - "DATABASE": Queries a shared MySQL/MariaDB or SQLite database directly
+  check-mode: "API"
+
+  # Sponsys Web API URL on the main server (used when check-mode is "API")
+  api-url: "http://127.0.0.1:8080"
+
+  # Secret Bearer token used to authenticate Velocity API requests with the main Paper server.
+  # A strong random token is automatically generated on your Paper server on first start;
+  # copy it from your Paper server's config.yml into your Velocity proxy's config.yml!
+  api-token: "CHANGE_ME"
+
+  # Require a valid api-token (or web.admin-token) on /api/whitelist and /api/velocity/* endpoints
+  require-api-token: true
+
+  # Optional IP allowlist for Velocity API requests (e.g. ["127.0.0.1", "::1"]).
+  # Leave empty [] to allow any IP that provides the valid api-token.
+  allowed-ips: []
+
+  # Shared database settings for Velocity (used when check-mode is "DATABASE" or as a fallback)
+  database:
+    sqlite-file: "../main/plugins/sponsys/trustData.db"
+    url: ""
+    username: ""
+    password: ""
+
+  # How often (in seconds) Velocity checks if players waiting in Limbo have been whitelisted
+  check-interval-seconds: 3
+
+  # How often (in seconds) to remind players in Limbo with the registration link (0 to disable repeating)
+  reminder-interval-seconds: 15
+
+  # Public registration URL shown to players in Limbo (leaves empty to auto-use web.public-url from main server)
+  public-url: ""
+
+  # Paper-side options:
+  # Send a BungeeCord ConnectOther packet when a player is whitelisted (also works without Sponsys on Velocity if a player is online)
+  bungeecord-connect-other: true
+  # When a player is unwhitelisted while online, move them to Limbo instead of disconnecting them
+  send-to-limbo-on-unwhitelist: true
+  # Only enable if Sponsys is NOT installed on Velocity and velocity.toml does not fall back to Limbo on kick
+  paper-redirect-on-join: false
+
+  # Messages shown to players in Limbo (MiniMessage format).
+  # Placeholders: <url>, <player>, <main_server>, <limbo_server>
+  messages:
+    limbo-welcome: "<red><bold>[WHITELIST]</bold></red> <yellow>You are not whitelisted on <aqua><main_server></aqua> yet! You have been placed in <aqua>Limbo</aqua>.</yellow><newline><gray>Register on our website to get whitelisted:</gray> <aqua><underlined><click:open_url:'<url>'><url></click></underlined></aqua><newline><dark_gray>You will be automatically connected to the main server once whitelisted!</dark_gray>"
+    limbo-reminder: "<gold><bold>[WHITELIST]</bold></gold> <yellow>Waiting in Limbo... Register at <aqua><underlined><click:open_url:'<url>'><url></click></underlined></aqua> to join <aqua><main_server></aqua> automatically!</yellow>"
+    limbo-title: "<red><bold>NOT WHITELISTED</bold></red>"
+    limbo-subtitle: "<yellow>Register at <aqua><url></aqua> to join!</yellow>"
+    limbo-actionbar: "<yellow>Waiting for whitelist... Register at <aqua><url></aqua></yellow>"
+    whitelisted-transfer: "<green><bold>[WHITELIST]</bold> You are now whitelisted! Connecting you to <aqua><main_server></aqua>...</green>"
+    whitelisted-title: "<green><bold>WHITELISTED!</bold></green>"
+    whitelisted-subtitle: "<yellow>Sending you to <aqua><main_server></aqua>...</yellow>"
+    blocked-server-switch: "<red><bold>[WHITELIST]</bold> You cannot join <yellow><main_server></yellow> until you are whitelisted at <aqua><underlined><click:open_url:'<url>'><url></click></underlined></aqua>!</red>"
+    removed-to-limbo: "<red><bold>[WHITELIST]</bold> You have been removed from the whitelist and moved to Limbo.</red>"
+

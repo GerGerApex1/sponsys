@@ -1,0 +1,1234 @@
+<!DOCTYPE html>
+<html lang="en" class="h-full">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>sponsorship system</title>
+    <meta name="description" content="spnsorship system">
+
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            theme: {
+                extend: {
+                    fontFamily: { sans: ['Inter', 'ui-sans-serif', 'system-ui', 'sans-serif'], mono: ['JetBrains Mono', 'ui-monospace', 'monospace'] },
+                    colors: { ink: { 950: '#07090f', 900: '#0b0f19', 850: '#0f1422', 800: '#141a2b', 700: '#1d2538', 600: '#2a3450' } }
+                }
+            }
+        };
+    </script>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet">
+    <script src="https://cdn.jsdelivr.net/npm/cytoscape@3.30.2/dist/cytoscape.min.js"></script>
+    <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.1/dist/cdn.min.js"></script>
+
+    <style>
+        [x-cloak] { display: none !important; }
+        body { background: radial-gradient(1200px 600px at 10% -10%, rgba(59,130,246,.12), transparent 60%),
+                            radial-gradient(900px 500px at 110% 10%, rgba(34,197,94,.08), transparent 60%), #07090f; }
+        .glass { background: rgba(15, 20, 34, .72); backdrop-filter: blur(10px); border: 1px solid rgba(255,255,255,.06); }
+        .scroll-thin::-webkit-scrollbar { width: 8px; height: 8px; }
+        .scroll-thin::-webkit-scrollbar-thumb { background: #2a3450; border-radius: 8px; }
+        .scroll-thin::-webkit-scrollbar-track { background: transparent; }
+        .pixel { image-rendering: pixelated; }
+        #cy { background-image: radial-gradient(rgba(255,255,255,.05) 1px, transparent 1px); background-size: 22px 22px; }
+        input[type=range] { accent-color: #3b82f6; }
+    </style>
+
+    <script>
+        // Cytoscape instance lives outside Alpine's reactive proxy for performance.
+        let cy = null;
+
+        const STATUS_COLORS = { ACTIVE: '#3b82f6', GRADUATED: '#22c55e', PENALIZED: '#ef4444', ROOT: '#f59e0b' };
+        const TIER_STYLES = {
+            ELDER: 'bg-amber-500/15 text-amber-300 ring-amber-500/30',
+            SPONSOR: 'bg-emerald-500/15 text-emerald-300 ring-emerald-500/30',
+            MEMBER: 'bg-sky-500/15 text-sky-300 ring-sky-500/30',
+            UNVERIFIED: 'bg-rose-500/15 text-rose-300 ring-rose-500/30'
+        };
+        const STATUS_STYLES = {
+            ACTIVE: 'bg-blue-500/15 text-blue-300 ring-blue-500/30',
+            GRADUATED: 'bg-green-500/15 text-green-300 ring-green-500/30',
+            PENALIZED: 'bg-red-500/15 text-red-300 ring-red-500/30',
+            PENDING: 'bg-yellow-500/15 text-yellow-300 ring-yellow-500/30',
+            APPLIED: 'bg-green-500/15 text-green-300 ring-green-500/30',
+            EXPIRED: 'bg-slate-500/15 text-slate-300 ring-slate-500/30',
+            CANCELLED: 'bg-slate-500/15 text-slate-300 ring-slate-500/30',
+            FAILED: 'bg-red-500/15 text-red-300 ring-red-500/30',
+            SKIPPED: 'bg-slate-500/15 text-slate-300 ring-slate-500/30'
+        };
+
+        function app() {
+            return {
+                // ---------------- global ----------------
+                tab: 'players',
+                config: { serverName: 'Minecraft Server', serverAddress: '', memberThreshold: 20, sponsorThreshold: 50, graduationMinutes: 1200, referralExpiryDays: 7, whitelistEnabled: true, requireReferral: false, penalties: {} },
+                players: [],
+                tree: { nodes: [], edges: [] },
+                loading: true,
+                loadError: '',
+                lastUpdated: null,
+                toasts: [],
+                graphSignature: '',
+
+                // ---------------- players tab ----------------
+                search: '',
+                tierFilter: 'ALL',
+                sortKey: 'trustScore',
+                sortDir: 'desc',
+                showIsolated: false,
+                selected: null,
+
+                // ---------------- register tab ----------------
+                reg: { username: '', code: '', discord: '' },
+                lookup: { state: 'idle', data: null, message: '' },
+                lookupTimer: null,
+                regBusy: false,
+                regError: '',
+                regSuccess: null,
+
+                // ---------------- admin tab ----------------
+                token: sessionStorage.getItem('ts_admin_token') || localStorage.getItem('ts_admin_token') || '',
+                tokenInput: '',
+                remember: false,
+                authed: false,
+                authBusy: false,
+                authError: '',
+                staffName: localStorage.getItem('ts_staff_name') || '',
+                adminSearch: '',
+                adminView: 'players',
+                overview: { referrals: [], auditLogs: [], whitelist: [], whitelistCount: 0 },
+                whitelistTarget: '',
+                whitelistBusy: false,
+                modal: { open: false, type: null, player: null, referral: null, score: 50, severity: 'WARN', reason: '', newSponsor: '', newSponsorInput: '', busy: false },
+
+                // =====================================================================
+                // Lifecycle
+                // =====================================================================
+                async init() {
+                    const params = new URLSearchParams(location.search);
+                    const ref = params.get('ref') || params.get('code');
+                    const hash = location.hash.replace('#', '');
+                    if (['players', 'register', 'admin'].includes(hash)) this.tab = hash;
+                    if (ref) { this.tab = 'register'; this.reg.code = ref; this.onCodeInput(); }
+
+                    this.$watch('tab', (t) => {
+                        history.replaceState(null, '', '#' + t + (location.search || ''));
+                        if (t === 'players') this.$nextTick(() => { if (cy) { cy.resize(); cy.fit(undefined, 40); } else this.renderGraph(true); });
+                        if (t === 'admin' && this.authed) this.loadOverview();
+                    });
+                    this.$watch('showIsolated', () => this.renderGraph(true));
+                    this.$watch('staffName', (v) => localStorage.setItem('ts_staff_name', v || ''));
+
+                    await this.loadConfig();
+                    await this.refresh();
+                    if (this.token) this.verifyToken(this.token, true);
+
+                    setInterval(() => { if (!document.hidden) this.refresh(true); }, 30000);
+                },
+
+                async api(path, options = {}) {
+                    const res = await fetch(path, options);
+                    let data = {};
+                    try { data = await res.json(); } catch (_) { /* empty body */ }
+                    return { ok: res.ok, status: res.status, data };
+                },
+
+                async loadConfig() {
+                    const { ok, data } = await this.api('/api/config');
+                    if (ok) this.config = { ...this.config, ...data };
+                    document.title = (this.config.serverName || 'Server') + ' · Chain of Trust';
+                },
+
+                async refresh(silent = false) {
+                    if (!silent) this.loading = true;
+                    try {
+                        const [p, t] = await Promise.all([this.api('/api/players'), this.api('/api/tree?all=true')]);
+                        if (!p.ok || !t.ok) throw new Error('API error');
+                        this.players = p.data.players || [];
+                        this.tree = t.data;
+                        this.loadError = '';
+                        this.lastUpdated = new Date();
+                        this.$nextTick(() => this.renderGraph(false));
+                        if (this.selected) {
+                            const fresh = this.players.find(x => x.uuid === this.selected.uuid);
+                            if (fresh) this.selected = { ...this.selected, ...fresh };
+                        }
+                    } catch (e) {
+                        this.loadError = 'Could not reach the server API. Retrying automatically…';
+                    } finally {
+                        this.loading = false;
+                    }
+                },
+
+                // =====================================================================
+                // Helpers
+                // =====================================================================
+                avatar(idOrName, size = 32) { return `https://mc-heads.net/avatar/${encodeURIComponent(idOrName)}/${size}`; },
+                formatPlaytime(m) { m = m || 0; const h = Math.floor(m / 60); return h > 0 ? `${h}h ${m % 60}m` : `${m}m`; },
+                tierClass(t) { return TIER_STYLES[t] || TIER_STYLES.UNVERIFIED; },
+                statusClass(s) { return STATUS_STYLES[s] || 'bg-slate-500/15 text-slate-300 ring-slate-500/30'; },
+                scoreClass(s) {
+                    if (s >= 80) return 'text-amber-300';
+                    if (s >= this.config.sponsorThreshold) return 'text-emerald-300';
+                    if (s >= this.config.memberThreshold) return 'text-sky-300';
+                    return 'text-rose-300';
+                },
+                scoreBar(s) {
+                    if (s >= 80) return 'bg-amber-400';
+                    if (s >= this.config.sponsorThreshold) return 'bg-emerald-400';
+                    if (s >= this.config.memberThreshold) return 'bg-sky-400';
+                    return 'bg-rose-400';
+                },
+                timeAgo(dateStr) {
+                    if (!dateStr) return '';
+                    const d = new Date(dateStr.replace(' ', 'T') + 'Z');
+                    const s = Math.max(0, (Date.now() - d.getTime()) / 1000);
+                    if (s < 60) return 'just now';
+                    if (s < 3600) return Math.floor(s / 60) + 'm ago';
+                    if (s < 86400) return Math.floor(s / 3600) + 'h ago';
+                    return Math.floor(s / 86400) + 'd ago';
+                },
+                toast(message, type = 'success') {
+                    const id = Date.now() + Math.random();
+                    this.toasts.push({ id, message, type });
+                    setTimeout(() => { this.toasts = this.toasts.filter(t => t.id !== id); }, 5000);
+                },
+                async copy(text) {
+                    try { await navigator.clipboard.writeText(text); this.toast('Copied to clipboard'); }
+                    catch (_) { this.toast('Copy failed - select and copy manually', 'error'); }
+                },
+
+                // =====================================================================
+                // Players table
+                // =====================================================================
+                get stats() {
+                    const edges = this.tree.edges || [];
+                    return {
+                        players: this.players.length,
+                        online: this.players.filter(p => p.online).length,
+                        active: edges.filter(e => e.status === 'ACTIVE').length,
+                        graduated: edges.filter(e => e.status === 'GRADUATED').length,
+                        penalized: edges.filter(e => e.status === 'PENALIZED').length,
+                        sponsors: this.players.filter(p => p.trustScore >= this.config.sponsorThreshold).length
+                    };
+                },
+
+                get filteredPlayers() {
+                    const q = this.search.trim().toLowerCase();
+                    let list = this.players.filter(p =>
+                        (!q || p.username.toLowerCase().includes(q) || (p.sponsorName || '').toLowerCase().includes(q)) &&
+                        (this.tierFilter === 'ALL' || p.tier === this.tierFilter)
+                    );
+                    const dir = this.sortDir === 'asc' ? 1 : -1;
+                    const key = this.sortKey;
+                    return list.sort((a, b) => {
+                        let av = a[key], bv = b[key];
+                        if (typeof av === 'string' || typeof bv === 'string' || av == null || bv == null) {
+                            return dir * String(av || '').localeCompare(String(bv || ''), undefined, { sensitivity: 'base' });
+                        }
+                        return dir * (av - bv);
+                    });
+                },
+
+                sortBy(key) {
+                    if (this.sortKey === key) this.sortDir = this.sortDir === 'asc' ? 'desc' : 'asc';
+                    else { this.sortKey = key; this.sortDir = (key === 'username' || key === 'sponsorName') ? 'asc' : 'desc'; }
+                },
+                sortIcon(key) { return this.sortKey !== key ? '↕' : (this.sortDir === 'asc' ? '↑' : '↓'); },
+
+                // =====================================================================
+                // Trust graph (Cytoscape)
+                // =====================================================================
+                renderGraph(force) {
+                    const container = document.getElementById('cy');
+                    if (!container || typeof cytoscape === 'undefined' || container.offsetParent === null) return;
+
+                    const edges = this.tree.edges || [];
+                    const involved = new Set();
+                    edges.forEach(e => { involved.add(e.source); involved.add(e.target); });
+                    const nodes = (this.tree.nodes || []).filter(n => this.showIsolated || involved.has(n.id));
+
+                    const signature = nodes.map(n => n.id + n.status).join('|') + '#' + edges.map(e => e.id + e.status).join('|');
+                    if (cy && !force && signature === this.graphSignature) {
+                        // Same structure: update data in place so the viewport doesn't jump.
+                        nodes.forEach(n => cy.getElementById(n.id).data({ ...n, label: n.username }));
+                        return;
+                    }
+                    this.graphSignature = signature;
+
+                    const elements = [
+                        ...nodes.map(n => ({ group: 'nodes', data: { ...n, label: n.username } })),
+                        ...edges.map(e => ({ group: 'edges', data: { ...e } }))
+                    ];
+
+                    if (!cy) {
+                        cy = cytoscape({
+                            container,
+                            elements,
+                            minZoom: 0.15,
+                            maxZoom: 3,
+                            style: [
+                                {
+                                    selector: 'node',
+                                    style: {
+                                        'width': 46, 'height': 46, 'shape': 'round-rectangle',
+                                        'background-color': '#1d2538',
+                                        'background-image': ele => `https://mc-heads.net/avatar/${ele.id()}/64`,
+                                        'background-fit': 'cover',
+                                        'background-image-crossorigin': 'null',
+                                        'border-width': 4,
+                                        'border-color': ele => STATUS_COLORS[ele.data('status')] || '#64748b',
+                                        'label': 'data(label)', 'color': '#e2e8f0', 'font-size': 11, 'font-weight': 600,
+                                        'text-valign': 'bottom', 'text-margin-y': 7,
+                                        'text-background-color': '#07090f', 'text-background-opacity': 0.75,
+                                        'text-background-padding': 3, 'text-background-shape': 'round-rectangle',
+                                        'transition-property': 'opacity, border-width', 'transition-duration': '200ms'
+                                    }
+                                },
+                                { selector: 'node[?online]', style: { 'underlay-color': '#22c55e', 'underlay-opacity': 0.25, 'underlay-padding': 6, 'underlay-shape': 'round-rectangle' } },
+                                {
+                                    selector: 'edge',
+                                    style: {
+                                        'width': 2.5, 'curve-style': 'bezier',
+                                        'line-color': ele => STATUS_COLORS[ele.data('status')] || '#64748b',
+                                        'target-arrow-color': ele => STATUS_COLORS[ele.data('status')] || '#64748b',
+                                        'target-arrow-shape': 'triangle', 'arrow-scale': 1.1, 'opacity': 0.8,
+                                        'transition-property': 'opacity, width', 'transition-duration': '200ms'
+                                    }
+                                },
+                                { selector: 'edge[status = "PENALIZED"]', style: { 'line-style': 'dashed' } },
+                                { selector: '.faded', style: { 'opacity': 0.12 } },
+                                { selector: 'node.highlight', style: { 'border-width': 6 } },
+                                { selector: 'edge.highlight', style: { 'width': 4, 'opacity': 1 } },
+                                { selector: 'node.focus', style: { 'border-color': '#f8fafc', 'border-width': 7 } }
+                            ]
+                        });
+                        cy.on('tap', 'node', (evt) => this.selectNode(evt.target.id()));
+                        cy.on('tap', (evt) => { if (evt.target === cy) this.clearSelection(); });
+                        cy.on('mouseover', 'node', () => { container.style.cursor = 'pointer'; });
+                        cy.on('mouseout', 'node', () => { container.style.cursor = 'default'; });
+                    } else {
+                        cy.elements().remove();
+                        cy.add(elements);
+                    }
+                    this.runLayout();
+                    if (this.selected && !cy.getElementById(this.selected.uuid).empty()) this.selectNode(this.selected.uuid, false);
+                },
+
+                runLayout() {
+                    if (!cy) return;
+                    const roots = cy.nodes().filter(n => n.indegree(false) === 0);
+                    cy.layout({
+                        name: 'breadthfirst', directed: true, roots: roots.length ? roots : undefined,
+                        spacingFactor: 1.15, padding: 40, avoidOverlap: true, animate: true, animationDuration: 450
+                    }).run();
+                },
+
+                selectNode(id, animate = true) {
+                    if (!cy) return;
+                    const node = cy.getElementById(id);
+                    if (node.empty()) {
+                        const p = this.players.find(x => x.uuid === id);
+                        if (p) { this.selected = { ...p, downstream: 0 }; this.toast(`${p.username} isn't part of any sponsorship chain yet`, 'info'); }
+                        return;
+                    }
+                    const branch = node.union(node.successors());
+                    cy.elements().removeClass('highlight focus').addClass('faded');
+                    branch.removeClass('faded').addClass('highlight');
+                    node.addClass('focus');
+                    // Keep the direct sponsor visible for context.
+                    node.incomers().removeClass('faded');
+
+                    const p = this.players.find(x => x.uuid === id) || {};
+                    this.selected = { ...p, downstream: node.successors('node').length };
+                    if (animate) cy.animate({ fit: { eles: branch.union(node.incomers()), padding: 70 }, duration: 450, easing: 'ease-in-out-cubic' });
+                },
+
+                focusPlayer(p) {
+                    if (p.sponsorUuid == null && p.sponseeCount === 0 && !this.showIsolated) {
+                        this.selected = { ...p, downstream: 0 };
+                        this.toast(`${p.username} isn't part of any sponsorship chain yet`, 'info');
+                        return;
+                    }
+                    document.getElementById('graph-card')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                    this.selectNode(p.uuid);
+                },
+
+                clearSelection() {
+                    this.selected = null;
+                    if (cy) cy.elements().removeClass('faded highlight focus');
+                },
+
+                fitGraph() { if (cy) cy.animate({ fit: { padding: 40 }, duration: 350 }); },
+
+                // =====================================================================
+                // Registration
+                // =====================================================================
+                get usernameValid() { return /^[A-Za-z0-9_]{3,16}$/.test(this.reg.username.trim()); },
+
+                onCodeInput() {
+                    clearTimeout(this.lookupTimer);
+                    const code = this.reg.code.trim();
+                    if (code.length < 3) { this.lookup = { state: 'idle', data: null, message: '' }; return; }
+                    this.lookup = { state: 'loading', data: null, message: '' };
+                    this.lookupTimer = setTimeout(async () => {
+                        const { ok, status, data } = await this.api('/api/referral/' + encodeURIComponent(code));
+                        if (code !== this.reg.code.trim()) return; // stale response
+                        if (status === 429) { this.lookup = { state: 'error', data: null, message: data.error || 'Slow down a little.' }; return; }
+                        if (!ok && status !== 404) { this.lookup = { state: 'error', data: null, message: 'Lookup failed.' }; return; }
+                        this.lookup = { state: data.valid ? 'valid' : 'invalid', data: data.referrer || null, message: data.message || data.error || '' };
+                    }, 400);
+                },
+
+                async submitRegistration() {
+                    this.regError = '';
+                    if (!this.usernameValid) { this.regError = 'Enter a valid Minecraft username (3-16 letters, numbers or underscores).'; return; }
+                    if (this.config.requireReferral && !this.reg.code.trim()) { this.regError = 'A referral code or sponsor username is required.'; return; }
+                    if (this.reg.code.trim() && this.lookup.state === 'invalid') { this.regError = this.lookup.message || 'Invalid referral code or sponsor.'; return; }
+                    this.regBusy = true;
+                    try {
+                        const { ok, data } = await this.api('/api/register', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({
+                                minecraftUsername: this.reg.username.trim(),
+                                referralCode: this.reg.code.trim() || null,
+                                discordTag: this.reg.discord.trim() || null
+                            })
+                        });
+                        if (ok) { this.regSuccess = data; this.refresh(true); }
+                        else this.regError = data.error || 'Registration failed.';
+                    } catch (_) {
+                        this.regError = 'Network error - please try again.';
+                    } finally {
+                        this.regBusy = false;
+                    }
+                },
+
+                resetRegistration() {
+                    this.regSuccess = null; this.regError = '';
+                    this.reg = { username: '', code: '', discord: '' };
+                    this.lookup = { state: 'idle', data: null, message: '' };
+                },
+
+                // =====================================================================
+                // Admin
+                // =====================================================================
+                authHeaders() { return { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + this.token }; },
+
+                async verifyToken(token, silent = false) {
+                    this.authBusy = true; this.authError = '';
+                    const prev = this.token;
+                    this.token = token;
+                    const { ok, status, data } = await this.api('/api/admin/verify', { headers: this.authHeaders() });
+                    this.authBusy = false;
+                    if (ok) {
+                        this.authed = true;
+                        if (!silent) {
+                            (this.remember ? localStorage : sessionStorage).setItem('ts_admin_token', token);
+                            this.tokenInput = '';
+                            this.toast('Admin dashboard unlocked');
+                        }
+                        this.loadOverview();
+                    } else {
+                        this.authed = false;
+                        this.token = silent ? '' : prev;
+                        sessionStorage.removeItem('ts_admin_token'); localStorage.removeItem('ts_admin_token');
+                        if (!silent) this.authError = data.error || (status === 401 ? 'Invalid admin token.' : 'Verification failed.');
+                    }
+                },
+
+                logout() {
+                    this.authed = false; this.token = '';
+                    sessionStorage.removeItem('ts_admin_token'); localStorage.removeItem('ts_admin_token');
+                },
+
+                async loadOverview() {
+                    const { ok, status, data } = await this.api('/api/admin/overview', { headers: this.authHeaders() });
+                    if (status === 401) { this.logout(); this.toast('Session expired - please log in again', 'error'); return; }
+                    if (ok) this.overview = data;
+                },
+
+                async addWhitelistPlayer() {
+                    const target = this.whitelistTarget.trim();
+                    if (!target) return;
+                    this.whitelistBusy = true;
+                    try {
+                        const { ok, data } = await this.api('/api/admin/action', {
+                            method: 'POST',
+                            headers: this.authHeaders(),
+                            body: JSON.stringify({ action: 'WHITELIST_ADD', target, staffName: this.staffName })
+                        });
+                        if (ok) {
+                            this.whitelistTarget = '';
+                            this.toast(data.message || 'Player added to whitelist', 'success');
+                            this.loadOverview();
+                        } else {
+                            this.toast(data.message || data.error || 'Failed to whitelist player', 'error');
+                        }
+                    } finally {
+                        this.whitelistBusy = false;
+                    }
+                },
+
+                async removeWhitelistPlayer(target) {
+                    if (!confirm(`Remove ${target} from the whitelist?`)) return;
+                    const { ok, data } = await this.api('/api/admin/action', {
+                        method: 'POST',
+                        headers: this.authHeaders(),
+                        body: JSON.stringify({ action: 'WHITELIST_REMOVE', target, staffName: this.staffName })
+                    });
+                    if (ok) {
+                        this.toast(data.message || 'Player removed from whitelist', 'success');
+                        this.loadOverview();
+                    } else {
+                        this.toast(data.message || data.error || 'Failed to remove player', 'error');
+                    }
+                },
+
+                get adminPlayers() {
+                    const q = this.adminSearch.trim().toLowerCase();
+                    return this.players
+                        .filter(p => !q || p.username.toLowerCase().includes(q) || (p.sponsorName || '').toLowerCase().includes(q))
+                        .slice()
+                        .sort((a, b) => a.username.localeCompare(b.username, undefined, { sensitivity: 'base' }));
+                },
+
+                get pendingCount() { return (this.overview.referrals || []).filter(r => r.status === 'PENDING').length; },
+
+                openModal(type, player = null, referral = null) {
+                    this.modal = {
+                        open: true, type, player, referral,
+                        score: player ? player.trustScore : 50,
+                        severity: type === 'penalty' ? (this.modal.severityPreset || 'WARN') : 'WARN',
+                        reason: '',
+                        newSponsor: '',
+                        newSponsorInput: '',
+                        busy: false
+                    };
+                },
+                openPenalty(player, severity) { this.openModal('penalty', player); this.modal.severity = severity; },
+                closeModal() { if (!this.modal.busy) this.modal.open = false; },
+
+                get eligibleSponsors() {
+                    const sponseeUuid = this.modal.player?.uuid;
+                    return this.players.filter(p => p.trustScore >= this.config.sponsorThreshold && p.uuid !== sponseeUuid);
+                },
+
+                penaltyPreview() {
+                    const p = (this.config.penalties || {})[this.modal.severity] || {};
+                    const player = this.modal.player || {};
+                    const collateral = player.sponsorshipStatus === 'GRADUATED' ? Math.ceil((p.sponsor || 0) * 0.25) : (p.sponsor || 0);
+                    return { sponsee: p.sponsee ?? '?', sponsor: player.sponsorName ? collateral : 0, sponsorName: player.sponsorName };
+                },
+
+                async confirmModal() {
+                    const m = this.modal;
+                    let payload;
+                    switch (m.type) {
+                        case 'changeSponsor': {
+                            const sponsorChoice = (m.newSponsorInput || '').trim() || m.newSponsor;
+                            if (!sponsorChoice) { this.toast('Please choose or enter a new sponsor', 'error'); return; }
+                            payload = { action: 'CHANGE_SPONSOR', target: m.player.uuid, newSponsor: sponsorChoice };
+                            break;
+                        }
+                        case 'score': payload = { action: 'SET_SCORE', target: m.player.uuid, score: Number(m.score) }; break;
+                        case 'penalty': payload = { action: 'PENALIZE', target: m.player.uuid, severity: m.severity, reason: m.reason }; break;
+                        case 'revoke': payload = { action: 'REVOKE_SPONSORSHIP', target: m.player.uuid }; break;
+                        case 'graduate': payload = { action: 'FORCE_GRADUATE', target: m.player.uuid }; break;
+                        case 'cancelReferral': payload = { action: 'CANCEL_REFERRAL', referralId: m.referral.id }; break;
+                        default: return;
+                    }
+                    m.busy = true;
+                    try {
+                        const { ok, status, data } = await this.api('/api/admin/action', {
+                            method: 'POST', headers: this.authHeaders(),
+                            body: JSON.stringify({ ...payload, staffName: this.staffName || undefined })
+                        });
+                        if (status === 401) { this.logout(); this.toast('Session expired - please log in again', 'error'); }
+                        else if (ok && data.success) this.toast(data.message || 'Done');
+                        else this.toast(data.message || data.error || 'Action failed', 'error');
+                    } catch (_) {
+                        this.toast('Network error', 'error');
+                    } finally {
+                        m.busy = false;
+                        m.open = false;
+                        this.refresh(true);
+                        if (this.authed) this.loadOverview();
+                    }
+                }
+            };
+        }
+    </script>
+</head>
+
+<body class="h-full text-slate-200 font-sans antialiased" x-data="app()" x-init="init()">
+<div class="min-h-full flex flex-col">
+
+    <!-- ================================================================ HEADER -->
+    <header class="sticky top-0 z-30 glass border-x-0 border-t-0">
+        <div class="max-w-[1500px] mx-auto px-4 sm:px-6 py-3 flex flex-wrap items-center gap-4">
+            <div class="flex items-center gap-3 mr-auto">
+                <div class="w-10 h-10 rounded-xl bg-gradient-to-br from-blue-500 to-emerald-500 grid place-items-center shadow-lg shadow-blue-500/20">
+                     <!-- <svg class="w-6 h-6 text-white" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 3v4m0 0a3 3 0 100 6 3 3 0 000-6zm0 6v3m0 0l-5 4m5-4l5 4M7 16a2 2 0 100 4 2 2 0 000-4zm10 0a2 2 0 100 4 2 2 0 000-4z"/></svg> -->
+                </div>
+                <div>
+                    <h1 class="text-lg font-extrabold tracking-tight leading-tight" x-text="config.serverName"></h1>
+                    <p class="text-xs text-slate-400">sponsorship system</p>
+                </div>
+            </div>
+
+            <nav class="flex p-1 rounded-xl bg-ink-850 ring-1 ring-white/5 text-sm font-semibold">
+                <template x-for="t in [{id:'players',label:'Players & Tree'},{id:'register',label: config.whitelistEnabled ? 'Whitelist' : 'Register'},{id:'admin',label:'Admin'}]" :key="t.id">
+                    <button @click="tab = t.id"
+                            :class="tab === t.id ? 'bg-blue-600 text-white shadow shadow-blue-600/30' : 'text-slate-400 hover:text-slate-100'"
+                            class="px-3 sm:px-4 py-1.5 rounded-lg transition flex items-center gap-2">
+                        <span x-text="t.label"></span>
+                        <span x-show="t.id === 'admin' && authed && pendingCount > 0" x-cloak
+                              class="text-[10px] px-1.5 rounded-full bg-yellow-400 text-ink-950" x-text="pendingCount"></span>
+                    </button>
+                </template>
+            </nav>
+        </div>
+    </header>
+
+    <main class="flex-1 max-w-[1500px] w-full mx-auto px-4 sm:px-6 py-6">
+
+        <div x-show="loadError" x-cloak class="mb-4 px-4 py-3 rounded-xl bg-rose-500/10 ring-1 ring-rose-500/30 text-rose-200 text-sm" x-text="loadError"></div>
+
+        <!-- ============================================================ TAB 1: PLAYERS & TREE -->
+        <section x-show="tab === 'players'" x-transition.opacity>
+            <!-- Stats -->
+            <div class="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3 mb-6">
+                <template x-for="s in [
+                    {label:'Players', value: stats.players, color:'text-slate-100'},
+                    {label:'Online now', value: stats.online, color:'text-emerald-300'},
+                    {label:'Sponsors', value: stats.sponsors, color:'text-amber-300'},
+                    {label:'Active', value: stats.active, color:'text-blue-300'},
+                    {label:'Graduated', value: stats.graduated, color:'text-green-300'},
+                    {label:'Penalized', value: stats.penalized, color:'text-red-300'}]" :key="s.label">
+                    <div class="glass rounded-2xl p-4">
+                        <p class="text-xs uppercase tracking-wider text-slate-400" x-text="s.label"></p>
+                        <p class="text-2xl font-extrabold mt-1" :class="s.color" x-text="loading && !players.length ? '–' : s.value"></p>
+                    </div>
+                </template>
+            </div>
+
+            <div class="grid grid-cols-1 2xl:grid-cols-5 gap-6">
+                <!-- Player table -->
+                <div class="2xl:col-span-3 glass rounded-2xl overflow-hidden flex flex-col">
+                    <div class="p-4 flex flex-wrap gap-3 items-center border-b border-white/5">
+                        <h2 class="font-bold text-lg mr-auto">Players</h2>
+                        <div class="relative">
+                            <svg class="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M21 21l-4.35-4.35M11 18a7 7 0 100-14 7 7 0 000 14z"/></svg>
+                            <input x-model="search" type="search" placeholder="Search player or sponsor…"
+                                   class="pl-9 pr-3 py-2 w-56 rounded-lg bg-ink-900 ring-1 ring-white/10 focus:ring-blue-500 focus:outline-none text-sm">
+                        </div>
+                        <select x-model="tierFilter" class="py-2 px-3 rounded-lg bg-ink-900 ring-1 ring-white/10 focus:ring-blue-500 focus:outline-none text-sm">
+                            <option value="ALL">All tiers</option>
+                            <option value="ELDER">Elder (80+)</option>
+                            <option value="SPONSOR">Sponsor</option>
+                            <option value="MEMBER">Member</option>
+                            <option value="UNVERIFIED">Unverified</option>
+                        </select>
+                        <button @click="refresh()" class="p-2 rounded-lg bg-ink-800 hover:bg-ink-700 ring-1 ring-white/5" title="Refresh">
+                            <svg class="w-4 h-4" :class="loading && 'animate-spin'" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
+                        </button>
+                    </div>
+
+                    <div class="overflow-auto scroll-thin max-h-[640px]">
+                        <table class="w-full text-sm">
+                            <thead class="sticky top-0 bg-ink-850/95 backdrop-blur text-slate-400 text-xs uppercase tracking-wider">
+                            <tr>
+                                <th class="text-left px-4 py-3 cursor-pointer select-none" @click="sortBy('username')">Player <span x-text="sortIcon('username')"></span></th>
+                                <th class="text-left px-4 py-3 cursor-pointer select-none" @click="sortBy('trustScore')">Trust <span x-text="sortIcon('trustScore')"></span></th>
+                                <th class="text-left px-4 py-3 cursor-pointer select-none hidden md:table-cell" @click="sortBy('sponsorName')">Sponsor <span x-text="sortIcon('sponsorName')"></span></th>
+                                <th class="text-left px-4 py-3 hidden lg:table-cell">Slots</th>
+                                <th class="text-left px-4 py-3 cursor-pointer select-none" @click="sortBy('playtimeMinutes')">Playtime <span x-text="sortIcon('playtimeMinutes')"></span></th>
+                            </tr>
+                            </thead>
+                            <tbody class="divide-y divide-white/5">
+                            <template x-for="p in filteredPlayers" :key="p.uuid">
+                                <tr @click="focusPlayer(p)" class="hover:bg-white/[.03] cursor-pointer transition"
+                                    :class="selected && selected.uuid === p.uuid ? 'bg-blue-500/10' : ''">
+                                    <td class="px-4 py-2.5">
+                                        <div class="flex items-center gap-3">
+                                            <div class="relative shrink-0">
+                                                <img :src="avatar(p.uuid, 32)" :alt="p.username" class="w-8 h-8 rounded-md pixel bg-ink-700" loading="lazy">
+                                                <span x-show="p.online" class="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full bg-emerald-400 ring-2 ring-ink-900"></span>
+                                            </div>
+                                            <div class="min-w-0">
+                                                <p class="font-semibold truncate" x-text="p.username"></p>
+                                                <span class="inline-block mt-0.5 text-[10px] font-bold px-1.5 py-px rounded ring-1" :class="tierClass(p.tier)" x-text="p.tier"></span>
+                                            </div>
+                                        </div>
+                                    </td>
+                                    <td class="px-4 py-2.5">
+                                        <div class="flex items-center gap-2">
+                                            <span class="font-mono font-bold w-8" :class="scoreClass(p.trustScore)" x-text="p.trustScore"></span>
+                                            <div class="w-16 h-1.5 rounded-full bg-ink-700 overflow-hidden hidden sm:block">
+                                                <div class="h-full rounded-full" :class="scoreBar(p.trustScore)" :style="`width:${p.trustScore}%`"></div>
+                                            </div>
+                                        </div>
+                                    </td>
+                                    <td class="px-4 py-2.5 hidden md:table-cell">
+                                        <template x-if="p.sponsorName">
+                                            <div class="flex items-center gap-2">
+                                                <img :src="avatar(p.sponsorUuid, 20)" class="w-5 h-5 rounded pixel" alt="">
+                                                <span x-text="p.sponsorName"></span>
+                                                <span class="text-[10px] font-bold px-1.5 py-px rounded ring-1" :class="statusClass(p.sponsorshipStatus)" x-text="p.sponsorshipStatus"></span>
+                                            </div>
+                                        </template>
+                                        <template x-if="!p.sponsorName"><span class="text-slate-500">—</span></template>
+                                    </td>
+                                    <td class="px-4 py-2.5 hidden lg:table-cell font-mono text-slate-300" x-text="`${p.usedSlots}/${p.maxSlots}`"></td>
+                                    <td class="px-4 py-2.5">
+                                        <span x-text="formatPlaytime(p.playtimeMinutes)"></span>
+                                        <template x-if="p.sponsorshipStatus === 'ACTIVE'">
+                                            <div class="w-20 h-1 rounded-full bg-ink-700 overflow-hidden mt-1" :title="`Graduation ${p.playtimeMinutes}/${p.graduationRequired} min`">
+                                                <div class="h-full bg-blue-400" :style="`width:${Math.min(100, p.playtimeMinutes / p.graduationRequired * 100)}%`"></div>
+                                            </div>
+                                        </template>
+                                    </td>
+                                </tr>
+                            </template>
+                            <tr x-show="!loading && filteredPlayers.length === 0">
+                                <td colspan="5" class="px-4 py-12 text-center text-slate-500">No players match your search.</td>
+                            </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                    <div class="px-4 py-2 text-xs text-slate-500 border-t border-white/5 flex justify-between">
+                        <span x-text="`${filteredPlayers.length} of ${players.length} players`"></span>
+                        <span x-show="lastUpdated" x-text="lastUpdated ? 'Updated ' + lastUpdated.toLocaleTimeString() : ''"></span>
+                    </div>
+                </div>
+
+                <!-- Trust graph -->
+                <div id="graph-card" class="2xl:col-span-2 glass rounded-2xl overflow-hidden flex flex-col">
+                    <div class="p-4 flex flex-wrap items-center gap-3 border-b border-white/5">
+                        <h2 class="font-bold text-lg mr-auto">Chain of Trust</h2>
+                        <label class="flex items-center gap-2 text-xs text-slate-400 cursor-pointer">
+                            <input type="checkbox" x-model="showIsolated" class="rounded bg-ink-900 border-white/20"> Show unlinked
+                        </label>
+                        <button @click="clearSelection(); fitGraph()" class="text-xs px-3 py-1.5 rounded-lg bg-ink-800 hover:bg-ink-700 ring-1 ring-white/5">Reset view</button>
+                        <button @click="runLayout()" class="text-xs px-3 py-1.5 rounded-lg bg-ink-800 hover:bg-ink-700 ring-1 ring-white/5">Re-layout</button>
+                    </div>
+                    <div class="relative flex-1 min-h-[560px]">
+                        <div id="cy" class="absolute inset-0"></div>
+                        <div x-show="!loading && (tree.edges || []).length === 0 && !showIsolated" x-cloak class="absolute inset-0 grid place-items-center text-slate-500 text-sm pointer-events-none">
+                            No sponsorships yet - the tree will grow as players vouch for each other.
+                        </div>
+
+                        <!-- Legend -->
+                        <div class="absolute bottom-3 left-3 glass rounded-xl px-3 py-2 text-xs space-y-1 pointer-events-none">
+                            <div class="flex items-center gap-2"><span class="w-3 h-3 rounded-sm" style="background:#f59e0b"></span> Root (no sponsor)</div>
+                            <div class="flex items-center gap-2"><span class="w-3 h-3 rounded-sm" style="background:#3b82f6"></span> Active</div>
+                            <div class="flex items-center gap-2"><span class="w-3 h-3 rounded-sm" style="background:#22c55e"></span> Graduated</div>
+                            <div class="flex items-center gap-2"><span class="w-3 h-3 rounded-sm" style="background:#ef4444"></span> Penalized</div>
+                            <div class="flex items-center gap-2 text-slate-400"><span class="w-3 h-3 rounded-sm ring-2 ring-emerald-400/50"></span> Online</div>
+                        </div>
+
+                        <!-- Selected node panel -->
+                        <div x-show="selected" x-cloak x-transition class="absolute top-3 right-3 w-64 glass rounded-xl p-4 text-sm">
+                            <template x-if="selected">
+                                <div>
+                                    <div class="flex items-center gap-3">
+                                        <img :src="avatar(selected.uuid, 48)" class="w-12 h-12 rounded-lg pixel" alt="">
+                                        <div class="min-w-0">
+                                            <p class="font-bold truncate" x-text="selected.username"></p>
+                                            <span class="text-[10px] font-bold px-1.5 py-px rounded ring-1" :class="tierClass(selected.tier)" x-text="selected.tier"></span>
+                                        </div>
+                                        <button @click="clearSelection()" class="ml-auto text-slate-500 hover:text-slate-200" aria-label="Close">✕</button>
+                                    </div>
+                                    <dl class="mt-3 grid grid-cols-2 gap-y-1.5 text-xs">
+                                        <dt class="text-slate-400">Trust score</dt><dd class="font-mono font-bold text-right" :class="scoreClass(selected.trustScore)" x-text="selected.trustScore"></dd>
+                                        <dt class="text-slate-400">Sponsor</dt><dd class="text-right truncate" x-text="selected.sponsorName || '—'"></dd>
+                                        <dt class="text-slate-400">Status</dt><dd class="text-right" x-text="selected.sponsorshipStatus || 'ROOT'"></dd>
+                                        <dt class="text-slate-400">Direct sponsees</dt><dd class="text-right" x-text="selected.sponseeCount"></dd>
+                                        <dt class="text-slate-400">Downstream branch</dt><dd class="text-right" x-text="selected.downstream"></dd>
+                                        <dt class="text-slate-400">Playtime</dt><dd class="text-right" x-text="formatPlaytime(selected.playtimeMinutes)"></dd>
+                                    </dl>
+                                </div>
+                            </template>
+                        </div>
+                    </div>
+                    <p class="px-4 py-2 text-xs text-slate-500 border-t border-white/5">Click a player to highlight their entire downstream branch. Scroll to zoom, drag to pan.</p>
+                </div>
+            </div>
+        </section>
+
+        <!-- ============================================================ TAB 2: REGISTER -->
+        <section x-show="tab === 'register'" x-cloak x-transition.opacity class="max-w-5xl mx-auto">
+            <div class="text-center mb-8">
+                <h2 class="text-3xl font-extrabold tracking-tight" x-text="config.whitelistEnabled ? 'Register for Whitelist' : 'Join with a referral'"></h2>
+                <p class="text-slate-400 mt-2" x-show="config.whitelistEnabled">
+                    Registration on the website is required to be whitelisted on the server.
+                    <span x-show="config.requireReferral">Enter your Minecraft username and a referral code from a trusted player to join.</span>
+                    <span x-show="!config.requireReferral">Enter your Minecraft username to get whitelisted, or include a referral code to also be vouched for automatically on join!</span>
+                </p>
+                <p class="text-slate-400 mt-2" x-show="!config.whitelistEnabled">New players start <span class="text-rose-300 font-semibold">Unverified</span> and can't build.
+                    Register with a code from a trusted player and you'll be vouched for automatically the moment you join.</p>
+            </div>
+
+            <div class="grid md:grid-cols-5 gap-6">
+                <!-- Form -->
+                <div class="md:col-span-3 glass rounded-2xl p-6">
+                    <template x-if="!regSuccess">
+                        <form @submit.prevent="submitRegistration()" class="space-y-5" novalidate>
+                            <div>
+                                <label for="mc-name" class="block text-sm font-semibold mb-1.5">Minecraft username</label>
+                                <div class="flex items-center gap-3">
+                                    <img :src="avatar(usernameValid ? reg.username.trim() : 'MHF_Question', 40)" class="w-10 h-10 rounded-lg pixel bg-ink-700 shrink-0" alt="">
+                                    <input id="mc-name" x-model="reg.username" maxlength="16" autocomplete="off" spellcheck="false" placeholder="Steve"
+                                           class="flex-1 px-4 py-2.5 rounded-lg bg-ink-900 ring-1 focus:outline-none font-mono"
+                                           :class="reg.username && !usernameValid ? 'ring-rose-500/60 focus:ring-rose-500' : 'ring-white/10 focus:ring-blue-500'">
+                                </div>
+                                <p x-show="reg.username && !usernameValid" class="text-xs text-rose-300 mt-1.5">3-16 characters: letters, numbers and underscores.</p>
+                            </div>
+
+                            <div>
+                                <label for="ref-code" class="block text-sm font-semibold mb-1.5">Referral code <span class="text-slate-500 font-normal" x-text="config.requireReferral ? '(required)' : '(optional - for auto-vouch)'"></span></label>
+                                <input id="ref-code" x-model="reg.code" @input="onCodeInput()" maxlength="32" autocomplete="off" spellcheck="false" placeholder="e.g. K7Q2M9XP"
+                                       class="w-full px-4 py-2.5 rounded-lg bg-ink-900 ring-1 ring-white/10 focus:ring-blue-500 focus:outline-none font-mono tracking-wider">
+                                <p class="text-xs text-slate-500 mt-1.5">Trusted players can find their code in-game with <code class="text-sky-300">/sponsor code</code>.</p>
+                            </div>
+
+                            <div>
+                                <label for="discord" class="block text-sm font-semibold mb-1.5">Discord <span class="text-slate-500 font-normal">(optional)</span></label>
+                                <input id="discord" x-model="reg.discord" maxlength="64" autocomplete="off" placeholder="username"
+                                       class="w-full px-4 py-2.5 rounded-lg bg-ink-900 ring-1 ring-white/10 focus:ring-blue-500 focus:outline-none">
+                            </div>
+
+                            <div x-show="regError" x-cloak class="px-4 py-3 rounded-lg bg-rose-500/10 ring-1 ring-rose-500/30 text-rose-200 text-sm" x-text="regError"></div>
+
+                            <button type="submit" :disabled="regBusy || !usernameValid || (config.requireReferral && !reg.code.trim()) || (reg.code.trim() && lookup.state === 'invalid')"
+                                    class="w-full py-3 rounded-xl font-bold bg-gradient-to-r from-blue-600 to-emerald-600 hover:from-blue-500 hover:to-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed transition shadow-lg shadow-blue-600/20">
+                                <span x-text="regBusy ? 'Registering…' : (config.whitelistEnabled ? (reg.code.trim() ? 'Register & Whitelist with Sponsor' : 'Register & Get Whitelisted') : 'Register & reserve my sponsor')"></span>
+                            </button>
+                        </form>
+                    </template>
+
+                    <template x-if="regSuccess">
+                        <div class="text-center py-4">
+                            <div class="w-16 h-16 mx-auto rounded-full bg-emerald-500/15 ring-1 ring-emerald-500/40 grid place-items-center">
+                                <svg class="w-8 h-8 text-emerald-300" fill="none" stroke="currentColor" stroke-width="3" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/></svg>
+                            </div>
+                            <h3 class="text-2xl font-extrabold mt-4" x-text="config.whitelistEnabled ? 'You are whitelisted!' : 'You\'re registered!'"></h3>
+                            <p class="text-slate-400 mt-1" x-text="regSuccess.message"></p>
+
+                            <ol class="text-left mt-6 space-y-3">
+                                <li class="flex gap-3"><span class="w-7 h-7 shrink-0 rounded-full bg-blue-600 grid place-items-center font-bold text-sm">1</span>
+                                    <span>Launch Minecraft and log in as <b class="font-mono" x-text="regSuccess.minecraftUsername"></b>.</span></li>
+                                <li class="flex gap-3"><span class="w-7 h-7 shrink-0 rounded-full bg-blue-600 grid place-items-center font-bold text-sm">2</span>
+                                    <div class="flex-1">Add the server and connect:
+                                        <button x-show="regSuccess.serverAddress" @click="copy(regSuccess.serverAddress)"
+                                                class="mt-2 w-full flex items-center justify-between px-4 py-2.5 rounded-lg bg-ink-900 ring-1 ring-white/10 hover:ring-blue-500 font-mono">
+                                            <span x-text="regSuccess.serverAddress"></span><span class="text-xs text-slate-400">click to copy</span>
+                                        </button>
+                                    </div></li>
+                                <template x-if="regSuccess.hasSponsor">
+                                    <li class="flex gap-3"><span class="w-7 h-7 shrink-0 rounded-full bg-blue-600 grid place-items-center font-bold text-sm">3</span>
+                                        <span>When you join, <b x-text="regSuccess.sponsor"></b> automatically vouches for you and building unlocks.
+                                            Your reservation expires in <b x-text="regSuccess.expiresInDays"></b> days.</span></li>
+                                </template>
+                                <template x-if="!regSuccess.hasSponsor">
+                                    <li class="flex gap-3"><span class="w-7 h-7 shrink-0 rounded-full bg-blue-600 grid place-items-center font-bold text-sm">3</span>
+                                        <span>You are whitelisted and can connect to the server! Ask a trusted player in-game to vouch for you (<code class="text-sky-300">/sponsor vouch</code>) to unlock building permissions.</span></li>
+                                </template>
+                            </ol>
+                            <p class="mt-6 text-xs text-slate-500">Welcome to the server! Be sure to follow all server rules.</p>
+                            <button @click="resetRegistration()" class="mt-4 text-sm text-sky-300 hover:underline">Register another player</button>
+                        </div>
+                    </template>
+                </div>
+
+                <!-- Live referrer feedback -->
+                <div class="md:col-span-2 space-y-4">
+                    <div class="glass rounded-2xl p-6">
+                        <h3 class="text-sm font-semibold text-slate-400 uppercase tracking-wider mb-4">Your referrer</h3>
+
+                        <div x-show="lookup.state === 'idle'" class="text-slate-500 text-sm">Enter a referral code to see who's vouching for you.</div>
+                        <div x-show="lookup.state === 'loading'" x-cloak class="flex items-center gap-3 text-slate-400 text-sm">
+                            <span class="w-4 h-4 rounded-full border-2 border-slate-500 border-t-transparent animate-spin"></span> Looking up code…
+                        </div>
+                        <div x-show="lookup.state === 'error'" x-cloak class="text-rose-300 text-sm" x-text="lookup.message"></div>
+
+                        <template x-if="(lookup.state === 'valid' || lookup.state === 'invalid') && lookup.data">
+                            <div>
+                                <div class="flex items-center gap-4">
+                                    <img :src="avatar(lookup.data.uuid, 64)" class="w-16 h-16 rounded-xl pixel" alt="">
+                                    <div>
+                                        <p class="text-xl font-bold" x-text="lookup.data.username"></p>
+                                        <span class="text-[10px] font-bold px-1.5 py-px rounded ring-1" :class="tierClass(lookup.data.tier)" x-text="lookup.data.tier"></span>
+                                    </div>
+                                </div>
+                                <div class="grid grid-cols-2 gap-3 mt-4">
+                                    <div class="rounded-xl bg-ink-900 p-3">
+                                        <p class="text-xs text-slate-400">Trust score</p>
+                                        <p class="text-xl font-extrabold font-mono" :class="scoreClass(lookup.data.trustScore)" x-text="lookup.data.trustScore"></p>
+                                    </div>
+                                    <div class="rounded-xl bg-ink-900 p-3">
+                                        <p class="text-xs text-slate-400">Free slots</p>
+                                        <p class="text-xl font-extrabold font-mono" :class="lookup.data.availableSlots > 0 ? 'text-emerald-300' : 'text-rose-300'"
+                                           x-text="`${lookup.data.availableSlots}/${lookup.data.maxSlots}`"></p>
+                                    </div>
+                                </div>
+                            </div>
+                        </template>
+
+                        <div x-show="lookup.state === 'valid' || lookup.state === 'invalid'" x-cloak
+                             class="mt-4 px-3 py-2 rounded-lg text-sm"
+                             :class="lookup.state === 'valid' ? 'bg-emerald-500/10 text-emerald-200 ring-1 ring-emerald-500/30' : 'bg-rose-500/10 text-rose-200 ring-1 ring-rose-500/30'"
+                             x-text="lookup.message"></div>
+                    </div>
+
+                    <div class="glass rounded-2xl p-6 text-sm text-slate-400 space-y-2">
+                        <h3 class="text-sm font-semibold text-slate-300 uppercase tracking-wider mb-2">How it works</h3>
+                        <p>• Sponsors need <b class="text-slate-200" x-text="config.sponsorThreshold"></b>+ Trust Score and a free slot.</p>
+                        <p>• Your sponsor's reputation is tied to yours until you graduate after
+                            <b class="text-slate-200" x-text="formatPlaytime(config.graduationMinutes)"></b> of clean playtime.</p>
+                        <p>• If you're penalized, your sponsor pays collateral too.</p>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- ============================================================ TAB 3: ADMIN -->
+        <section x-show="tab === 'admin'" x-cloak x-transition.opacity>
+            <!-- Login -->
+            <div x-show="!authed" class="max-w-md mx-auto glass rounded-2xl p-8 mt-8">
+                <div class="w-12 h-12 rounded-xl bg-rose-500/15 ring-1 ring-rose-500/30 grid place-items-center mb-4">
+                    <svg class="w-6 h-6 text-rose-300" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"/></svg>
+                </div>
+                <h2 class="text-xl font-bold">Staff dashboard</h2>
+                <p class="text-sm text-slate-400 mt-1">Enter the admin API key from <code class="text-sky-300">config.yml</code> → <code class="text-sky-300">web.admin-token</code>.</p>
+                <form @submit.prevent="verifyToken(tokenInput.trim())" class="mt-6 space-y-4">
+                    <input x-model="tokenInput" type="password" autocomplete="current-password" placeholder="Admin API key"
+                           class="w-full px-4 py-2.5 rounded-lg bg-ink-900 ring-1 ring-white/10 focus:ring-blue-500 focus:outline-none font-mono">
+                    <label class="flex items-center gap-2 text-sm text-slate-400"><input type="checkbox" x-model="remember" class="rounded bg-ink-900 border-white/20"> Remember on this device</label>
+                    <div x-show="authError" x-cloak class="px-3 py-2 rounded-lg bg-rose-500/10 ring-1 ring-rose-500/30 text-rose-200 text-sm" x-text="authError"></div>
+                    <button type="submit" :disabled="authBusy || !tokenInput.trim()" class="w-full py-2.5 rounded-xl font-bold bg-blue-600 hover:bg-blue-500 disabled:opacity-40 transition">
+                        <span x-text="authBusy ? 'Verifying…' : 'Unlock'"></span>
+                    </button>
+                </form>
+            </div>
+
+            <!-- Dashboard -->
+            <div x-show="authed" x-cloak>
+                <div class="flex flex-wrap items-center gap-3 mb-5">
+                    <div class="flex p-1 rounded-xl bg-ink-850 ring-1 ring-white/5 text-sm font-semibold">
+                        <button @click="adminView = 'players'" :class="adminView === 'players' ? 'bg-ink-700 text-white' : 'text-slate-400'" class="px-4 py-1.5 rounded-lg">Players</button>
+                        <button @click="adminView = 'whitelist'; loadOverview()" :class="adminView === 'whitelist' ? 'bg-ink-700 text-white' : 'text-slate-400'" class="px-4 py-1.5 rounded-lg">
+                            Whitelist <span x-show="overview.whitelistCount" class="ml-1 text-[10px] px-1.5 rounded-full bg-blue-500 text-white" x-text="overview.whitelistCount"></span>
+                        </button>
+                        <button @click="adminView = 'referrals'; loadOverview()" :class="adminView === 'referrals' ? 'bg-ink-700 text-white' : 'text-slate-400'" class="px-4 py-1.5 rounded-lg">
+                            Referrals <span x-show="pendingCount" class="ml-1 text-[10px] px-1.5 rounded-full bg-yellow-400 text-ink-950" x-text="pendingCount"></span>
+                        </button>
+                        <button @click="adminView = 'audit'; loadOverview()" :class="adminView === 'audit' ? 'bg-ink-700 text-white' : 'text-slate-400'" class="px-4 py-1.5 rounded-lg">Audit log</button>
+                    </div>
+                    <div class="ml-auto flex items-center gap-2">
+                        <input x-model="staffName" maxlength="16" placeholder="Your IGN (for audit log)"
+                               class="px-3 py-2 w-52 rounded-lg bg-ink-900 ring-1 ring-white/10 focus:ring-blue-500 focus:outline-none text-sm">
+                        <button @click="logout()" class="px-3 py-2 rounded-lg bg-ink-800 hover:bg-rose-600/30 ring-1 ring-white/5 text-sm">Log out</button>
+                    </div>
+                </div>
+
+                <!-- Admin: players -->
+                <div x-show="adminView === 'players'" class="glass rounded-2xl overflow-hidden">
+                    <div class="p-4 border-b border-white/5 flex items-center gap-3">
+                        <h2 class="font-bold text-lg mr-auto">Manage players</h2>
+                        <input x-model="adminSearch" type="search" placeholder="Filter…"
+                               class="px-3 py-2 w-56 rounded-lg bg-ink-900 ring-1 ring-white/10 focus:ring-blue-500 focus:outline-none text-sm">
+                    </div>
+                    <div class="overflow-auto scroll-thin max-h-[680px]">
+                        <table class="w-full text-sm">
+                            <thead class="sticky top-0 bg-ink-850/95 backdrop-blur text-slate-400 text-xs uppercase tracking-wider">
+                            <tr>
+                                <th class="text-left px-4 py-3">Player</th>
+                                <th class="text-left px-4 py-3">Trust</th>
+                                <th class="text-left px-4 py-3 hidden lg:table-cell">Sponsorship</th>
+                                <th class="text-right px-4 py-3">Actions</th>
+                            </tr>
+                            </thead>
+                            <tbody class="divide-y divide-white/5">
+                            <template x-for="p in adminPlayers" :key="p.uuid">
+                                <tr class="hover:bg-white/[.02]">
+                                    <td class="px-4 py-2.5">
+                                        <div class="flex items-center gap-3">
+                                            <div class="relative shrink-0">
+                                                <img :src="avatar(p.uuid, 32)" class="w-8 h-8 rounded-md pixel bg-ink-700" alt="" loading="lazy">
+                                                <span x-show="p.online" class="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full bg-emerald-400 ring-2 ring-ink-900"></span>
+                                            </div>
+                                            <div>
+                                                <p class="font-semibold" x-text="p.username"></p>
+                                                <p class="text-[11px] text-slate-500 font-mono" x-text="p.uuid"></p>
+                                            </div>
+                                        </div>
+                                    </td>
+                                    <td class="px-4 py-2.5">
+                                        <span class="font-mono font-bold" :class="scoreClass(p.trustScore)" x-text="p.trustScore"></span>
+                                        <span class="ml-1 text-[10px] font-bold px-1.5 py-px rounded ring-1" :class="tierClass(p.tier)" x-text="p.tier"></span>
+                                    </td>
+                                    <td class="px-4 py-2.5 hidden lg:table-cell">
+                                        <template x-if="p.sponsorName">
+                                            <span><span class="text-slate-400">by</span> <span x-text="p.sponsorName"></span>
+                                                <span class="ml-1 text-[10px] font-bold px-1.5 py-px rounded ring-1" :class="statusClass(p.sponsorshipStatus)" x-text="p.sponsorshipStatus"></span></span>
+                                        </template>
+                                        <template x-if="!p.sponsorName"><span class="text-slate-500">—</span></template>
+                                    </td>
+                                    <td class="px-4 py-2.5">
+                                        <div class="flex flex-wrap justify-end gap-1.5">
+                                            <button @click="openModal('changeSponsor', p)" class="px-2.5 py-1 rounded-md text-xs font-semibold bg-indigo-500/15 text-indigo-200 ring-1 ring-indigo-500/30 hover:bg-indigo-500/25">Change sponsor</button>
+                                            <button @click="openModal('score', p)" class="px-2.5 py-1 rounded-md text-xs font-semibold bg-sky-500/15 text-sky-200 ring-1 ring-sky-500/30 hover:bg-sky-500/25">Set score</button>
+                                            <button @click="openPenalty(p, 'WARN')" class="px-2.5 py-1 rounded-md text-xs font-semibold bg-yellow-500/15 text-yellow-200 ring-1 ring-yellow-500/30 hover:bg-yellow-500/25">Warn</button>
+                                            <button @click="openPenalty(p, 'TEMPBAN')" class="px-2.5 py-1 rounded-md text-xs font-semibold bg-orange-500/15 text-orange-200 ring-1 ring-orange-500/30 hover:bg-orange-500/25">TempBan</button>
+                                            <button @click="openPenalty(p, 'PERMBAN')" class="px-2.5 py-1 rounded-md text-xs font-semibold bg-red-500/15 text-red-200 ring-1 ring-red-500/30 hover:bg-red-500/25">PermBan</button>
+                                            <button x-show="p.sponsorName" @click="openModal('revoke', p)" class="px-2.5 py-1 rounded-md text-xs font-semibold bg-slate-500/15 text-slate-200 ring-1 ring-slate-500/30 hover:bg-slate-500/25">Revoke</button>
+                                            <button x-show="p.sponsorshipStatus === 'ACTIVE'" @click="openModal('graduate', p)" class="px-2.5 py-1 rounded-md text-xs font-semibold bg-green-500/15 text-green-200 ring-1 ring-green-500/30 hover:bg-green-500/25">Graduate</button>
+                                        </div>
+                                    </td>
+                                </tr>
+                            </template>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <!-- Admin: whitelist -->
+                <div x-show="adminView === 'whitelist'" class="glass rounded-2xl overflow-hidden">
+                    <div class="p-4 border-b border-white/5 flex flex-wrap items-center gap-3">
+                        <div>
+                            <h2 class="font-bold text-lg">Server Whitelist</h2>
+                            <p class="text-xs text-slate-400">Players registered via website or manually added by staff.</p>
+                        </div>
+                        <form @submit.prevent="addWhitelistPlayer()" class="ml-auto flex items-center gap-2">
+                            <input x-model="whitelistTarget" placeholder="Username or UUID"
+                                   class="px-3 py-1.5 rounded-lg bg-ink-900 ring-1 ring-white/10 focus:ring-blue-500 focus:outline-none text-sm font-mono w-48">
+                            <button type="submit" :disabled="whitelistBusy || !whitelistTarget.trim()"
+                                    class="px-3 py-1.5 rounded-lg font-semibold bg-blue-600 hover:bg-blue-500 text-sm disabled:opacity-40 transition">
+                                <span x-text="whitelistBusy ? 'Adding…' : 'Add to Whitelist'"></span>
+                            </button>
+                        </form>
+                    </div>
+                    <div class="overflow-auto scroll-thin max-h-[680px]">
+                        <table class="w-full text-sm">
+                            <thead class="sticky top-0 bg-ink-850/95 text-slate-400 text-xs uppercase tracking-wider">
+                            <tr>
+                                <th class="text-left px-4 py-3">Player</th>
+                                <th class="text-left px-4 py-3">Added By</th>
+                                <th class="text-left px-4 py-3 hidden md:table-cell">Date</th>
+                                <th class="text-right px-4 py-3">Actions</th>
+                            </tr>
+                            </thead>
+                            <tbody class="divide-y divide-white/5">
+                            <template x-for="w in (overview.whitelist || [])" :key="w.uuid">
+                                <tr>
+                                    <td class="px-4 py-2.5">
+                                        <div class="flex items-center gap-2">
+                                            <img :src="avatar(w.uuid, 24)" class="w-6 h-6 rounded pixel" alt="">
+                                            <span class="font-semibold" x-text="w.username"></span>
+                                        </div>
+                                    </td>
+                                    <td class="px-4 py-2.5 text-slate-300 font-mono text-xs" x-text="w.addedBy"></td>
+                                    <td class="px-4 py-2.5 hidden md:table-cell text-slate-400" :title="w.createdAt" x-text="timeAgo(w.createdAt)"></td>
+                                    <td class="px-4 py-2.5 text-right">
+                                        <button @click="removeWhitelistPlayer(w.username)"
+                                                class="px-2.5 py-1 rounded-md text-xs font-semibold bg-red-500/15 text-red-200 ring-1 ring-red-500/30 hover:bg-red-500/25">Remove</button>
+                                    </td>
+                                </tr>
+                            </template>
+                            <tr x-show="!(overview.whitelist || []).length"><td colspan="4" class="px-4 py-12 text-center text-slate-500">No whitelisted players found.</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <!-- Admin: referrals -->
+                <div x-show="adminView === 'referrals'" class="glass rounded-2xl overflow-hidden">
+                    <div class="p-4 border-b border-white/5"><h2 class="font-bold text-lg">Web referrals</h2></div>
+                    <div class="overflow-auto scroll-thin max-h-[680px]">
+                        <table class="w-full text-sm">
+                            <thead class="sticky top-0 bg-ink-850/95 text-slate-400 text-xs uppercase tracking-wider">
+                            <tr>
+                                <th class="text-left px-4 py-3">#</th>
+                                <th class="text-left px-4 py-3">Player</th>
+                                <th class="text-left px-4 py-3">Sponsor</th>
+                                <th class="text-left px-4 py-3 hidden md:table-cell">Discord</th>
+                                <th class="text-left px-4 py-3">Status</th>
+                                <th class="text-left px-4 py-3 hidden md:table-cell">Created</th>
+                                <th class="px-4 py-3"></th>
+                            </tr>
+                            </thead>
+                            <tbody class="divide-y divide-white/5">
+                            <template x-for="r in overview.referrals" :key="r.id">
+                                <tr>
+                                    <td class="px-4 py-2.5 font-mono text-slate-500" x-text="r.id"></td>
+                                    <td class="px-4 py-2.5">
+                                        <div class="flex items-center gap-2">
+                                            <img :src="avatar(r.minecraftUuid || r.minecraftUsername, 24)" class="w-6 h-6 rounded pixel" alt="">
+                                            <span class="font-semibold" x-text="r.minecraftUsername"></span>
+                                        </div>
+                                    </td>
+                                    <td class="px-4 py-2.5" x-text="r.sponsorName || '?'"></td>
+                                    <td class="px-4 py-2.5 hidden md:table-cell text-slate-400" x-text="r.discordTag || '—'"></td>
+                                    <td class="px-4 py-2.5"><span class="text-[10px] font-bold px-1.5 py-px rounded ring-1" :class="statusClass(r.status)" x-text="r.status"></span></td>
+                                    <td class="px-4 py-2.5 hidden md:table-cell text-slate-400" :title="r.createdAt" x-text="timeAgo(r.createdAt)"></td>
+                                    <td class="px-4 py-2.5 text-right">
+                                        <button x-show="r.status === 'PENDING'" @click="openModal('cancelReferral', null, r)"
+                                                class="px-2.5 py-1 rounded-md text-xs font-semibold bg-red-500/15 text-red-200 ring-1 ring-red-500/30 hover:bg-red-500/25">Cancel</button>
+                                    </td>
+                                </tr>
+                            </template>
+                            <tr x-show="!overview.referrals.length"><td colspan="7" class="px-4 py-12 text-center text-slate-500">No web registrations yet.</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <!-- Admin: audit log -->
+                <div x-show="adminView === 'audit'" class="glass rounded-2xl overflow-hidden">
+                    <div class="p-4 border-b border-white/5"><h2 class="font-bold text-lg">Audit log</h2></div>
+                    <ul class="divide-y divide-white/5 max-h-[680px] overflow-auto scroll-thin">
+                        <template x-for="l in overview.auditLogs" :key="l.id">
+                            <li class="px-4 py-3 flex flex-wrap items-baseline gap-x-3 gap-y-1 text-sm">
+                                <span class="font-mono text-xs text-slate-500 w-20" :title="l.createdAt" x-text="timeAgo(l.createdAt)"></span>
+                                <span class="font-semibold text-sky-300" x-text="l.actor"></span>
+                                <span class="text-[10px] font-bold px-1.5 py-px rounded bg-ink-700 text-slate-200" x-text="l.action"></span>
+                                <span class="font-semibold" x-text="l.target || ''"></span>
+                                <span class="text-slate-400 basis-full sm:basis-auto" x-text="l.details || ''"></span>
+                            </li>
+                        </template>
+                        <li x-show="!overview.auditLogs.length" class="px-4 py-12 text-center text-slate-500">Nothing logged yet.</li>
+                    </ul>
+                </div>
+            </div>
+        </section>
+    </main>
+
+    <footer class="text-center text-xs text-slate-600 py-6">Chain of Trust · avatars by mc-heads.net</footer>
+</div>
+
+<!-- ================================================================ MODAL -->
+<div x-show="modal.open" x-cloak class="fixed inset-0 z-50 grid place-items-center p-4" @keydown.escape.window="closeModal()">
+    <div class="absolute inset-0 bg-black/60 backdrop-blur-sm" @click="closeModal()" x-transition.opacity></div>
+    <div class="relative w-full max-w-md glass rounded-2xl p-6 shadow-2xl" x-transition>
+        <template x-if="modal.player">
+            <div class="flex items-center gap-3 mb-4">
+                <img :src="avatar(modal.player.uuid, 40)" class="w-10 h-10 rounded-lg pixel" alt="">
+                <div>
+                    <p class="font-bold" x-text="modal.player.username"></p>
+                    <p class="text-xs text-slate-400" x-text="`Trust ${modal.player.trustScore} · ${modal.player.sponsorName ? 'Sponsor: ' + modal.player.sponsorName : 'No sponsor'}`"></p>
+                </div>
+            </div>
+        </template>
+
+        <!-- Set score -->
+        <template x-if="modal.type === 'score'">
+            <div>
+                <h3 class="text-lg font-bold mb-3">Set Trust Score</h3>
+                <div class="flex items-center gap-4">
+                    <input type="range" min="0" max="100" x-model.number="modal.score" class="flex-1">
+                    <input type="number" min="0" max="100" x-model.number="modal.score" class="w-20 px-3 py-2 rounded-lg bg-ink-900 ring-1 ring-white/10 font-mono text-center">
+                </div>
+                <div class="flex flex-wrap gap-2 mt-3">
+                    <template x-for="preset in [0, 10, config.memberThreshold, config.sponsorThreshold, 80, 100]" :key="preset">
+                        <button @click="modal.score = preset" class="px-2.5 py-1 rounded-md text-xs bg-ink-800 hover:bg-ink-700 ring-1 ring-white/5 font-mono" x-text="preset"></button>
+                    </template>
+                </div>
+            </div>
+        </template>
+
+        <!-- Penalty -->
+        <template x-if="modal.type === 'penalty'">
+            <div>
+                <h3 class="text-lg font-bold mb-3">Collateral penalty</h3>
+                <div class="grid grid-cols-3 gap-2">
+                    <template x-for="sev in ['WARN', 'TEMPBAN', 'PERMBAN']" :key="sev">
+                        <button @click="modal.severity = sev" class="py-2 rounded-lg text-sm font-bold ring-1 transition"
+                                :class="modal.severity === sev ? (sev === 'WARN' ? 'bg-yellow-500/25 ring-yellow-400 text-yellow-100' : sev === 'TEMPBAN' ? 'bg-orange-500/25 ring-orange-400 text-orange-100' : 'bg-red-500/25 ring-red-400 text-red-100') : 'bg-ink-800 ring-white/5 text-slate-400'"
+                                x-text="sev"></button>
+                    </template>
+                </div>
+                <div class="mt-4 rounded-xl bg-ink-900 p-3 text-sm space-y-1">
+                    <p><span class="text-slate-400">Offender loses</span> <b class="text-rose-300" x-text="`-${penaltyPreview().sponsee} trust`"></b></p>
+                    <p x-show="penaltyPreview().sponsorName"><span class="text-slate-400">Sponsor</span> <b x-text="penaltyPreview().sponsorName"></b>
+                        <span class="text-slate-400">loses</span> <b class="text-rose-300" x-text="`-${penaltyPreview().sponsor} trust`"></b></p>
+                    <p x-show="!penaltyPreview().sponsorName" class="text-slate-500">No sponsor - no collateral.</p>
+                </div>
+                <label class="block text-sm font-semibold mt-4 mb-1.5">Reason</label>
+                <input x-model="modal.reason" maxlength="200" placeholder="Griefing spawn, chat abuse…"
+                       class="w-full px-3 py-2 rounded-lg bg-ink-900 ring-1 ring-white/10 focus:ring-blue-500 focus:outline-none text-sm">
+            </div>
+        </template>
+
+        <!-- Change sponsor -->
+        <template x-if="modal.type === 'changeSponsor'">
+            <div>
+                <h3 class="text-lg font-bold mb-2">Change Sponsor</h3>
+                <p class="text-sm text-slate-400 mb-4">
+                    Reassign sponsor for <b class="text-slate-200" x-text="modal.player?.username"></b>.
+                    <span x-show="modal.player?.sponsorName">Current sponsor: <b class="text-yellow-300" x-text="modal.player?.sponsorName"></b>.</span>
+                    <span x-show="!modal.player?.sponsorName">Currently has no sponsor.</span>
+                </p>
+
+                <label class="block text-sm font-semibold mb-1.5">Select New Sponsor</label>
+                <select x-model="modal.newSponsor" class="w-full px-3 py-2 rounded-lg bg-ink-900 ring-1 ring-white/10 focus:ring-blue-500 focus:outline-none text-sm mb-3">
+                    <option value="">-- Choose from eligible sponsors --</option>
+                    <template x-for="s in eligibleSponsors" :key="s.uuid">
+                        <option :value="s.username" x-text="`${s.username} (Trust: ${s.trustScore}, Free slots: ${s.maxSlots - s.usedSlots})`"></option>
+                    </template>
+                </select>
+
+                <div class="text-xs text-slate-500 mb-1.5">Or enter username / UUID manually:</div>
+                <input x-model="modal.newSponsorInput" placeholder="Sponsor username or UUID"
+                       class="w-full px-3 py-2 rounded-lg bg-ink-900 ring-1 ring-white/10 focus:ring-blue-500 focus:outline-none text-sm font-mono">
+                <p class="text-xs text-slate-500 mt-2">The old sponsor's slot will be refunded and the new sponsor will be responsible for this sponsee.</p>
+            </div>
+        </template>
+
+        <template x-if="modal.type === 'revoke'">
+            <div>
+                <h3 class="text-lg font-bold mb-2">Revoke sponsorship?</h3>
+                <p class="text-sm text-slate-400">This removes the link between <b class="text-slate-200" x-text="modal.player.sponsorName"></b> and
+                    <b class="text-slate-200" x-text="modal.player.username"></b>. Active sponsees go back on probation and the sponsor's slot is refunded.</p>
+            </div>
+        </template>
+
+        <template x-if="modal.type === 'graduate'">
+            <div>
+                <h3 class="text-lg font-bold mb-2">Force graduation?</h3>
+                <p class="text-sm text-slate-400">Skip the playtime requirement. <b class="text-slate-200" x-text="modal.player.sponsorName"></b> earns +10 Trust and gets their slot back.</p>
+            </div>
+        </template>
+
+        <template x-if="modal.type === 'cancelReferral' && modal.referral">
+            <div>
+                <h3 class="text-lg font-bold mb-2">Cancel referral?</h3>
+                <p class="text-sm text-slate-400">Cancel the pending registration of <b class="text-slate-200" x-text="modal.referral.minecraftUsername"></b>
+                    (sponsor <b class="text-slate-200" x-text="modal.referral.sponsorName"></b>). The reserved slot is released.</p>
+            </div>
+        </template>
+
+        <div class="flex justify-end gap-2 mt-6">
+            <button @click="closeModal()" :disabled="modal.busy" class="px-4 py-2 rounded-lg bg-ink-800 hover:bg-ink-700 ring-1 ring-white/5 text-sm">Cancel</button>
+            <button @click="confirmModal()" :disabled="modal.busy"
+                    class="px-4 py-2 rounded-lg text-sm font-bold disabled:opacity-50"
+                    :class="['penalty', 'revoke', 'cancelReferral'].includes(modal.type) ? 'bg-red-600 hover:bg-red-500' : 'bg-blue-600 hover:bg-blue-500'">
+                <span x-text="modal.busy ? 'Working…' : 'Confirm'"></span>
+            </button>
+        </div>
+    </div>
+</div>
+
+<!-- ================================================================ TOASTS -->
+<div class="fixed bottom-4 right-4 z-[60] space-y-2 w-80">
+    <template x-for="t in toasts" :key="t.id">
+        <div x-transition class="px-4 py-3 rounded-xl text-sm shadow-xl ring-1 backdrop-blur"
+             :class="t.type === 'error' ? 'bg-rose-950/90 ring-rose-500/40 text-rose-100' : t.type === 'info' ? 'bg-ink-800/95 ring-white/10 text-slate-200' : 'bg-emerald-950/90 ring-emerald-500/40 text-emerald-100'"
+             x-text="t.message"></div>
+    </template>
+</div>
+</body>
+</html>
