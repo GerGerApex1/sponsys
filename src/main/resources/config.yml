@@ -33,6 +33,9 @@ settings:
       sponsor-collateral: 50
       command: ""                  # e.g. "ban %player% %reason%"
 
+  # Leave url empty to use local SQLite (plugins/sponsys/trustData.db).
+  # To migrate an existing SQLite database to MySQL/MariaDB: fill in url, username, and password below,
+  # then run `/sponsor migrate` (on Paper) or `/vtrust migrate` (on Velocity)!
   database:
     url: ""
     username: ""

@@ -15,7 +15,7 @@ commands:
   sponsor:
     description: Main command for the Sponsorship & Trust system
     aliases: [trust, vouch]
-    usage: /sponsor <gui|vouch|revoke|status|tree|code|web|penalize|setscore|graduate|reload>
+    usage: /sponsor <gui|vouch|revoke|status|tree|code|web|penalize|setscore|graduate|migrate|reload>
 
 permissions:
   trustsponsor.admin:

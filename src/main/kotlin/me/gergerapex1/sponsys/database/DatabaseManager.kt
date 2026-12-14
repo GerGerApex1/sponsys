@@ -17,7 +17,7 @@ import java.util.UUID
  * All access goes through a single JDBC connection guarded by @Synchronized, so it is safe to call
  * from the main thread, the async playtime timer and the web server worker threads alike.
  */
-class DatabaseManager(private val dbConfig: DatabaseConfig) {
+class DatabaseManager(private var dbConfig: DatabaseConfig) {
 
     private var connection: Connection? = null
     private var isMysql: Boolean = false
@@ -26,6 +26,28 @@ class DatabaseManager(private val dbConfig: DatabaseConfig) {
 
     val isConnected: Boolean
         @Synchronized get() = connection?.let { runCatching { !it.isClosed }.getOrDefault(false) } == true
+
+    val isUsingMysql: Boolean
+        @Synchronized get() = isMysql
+
+    @Synchronized
+    fun reconfigureAndReconnect(newConfig: DatabaseConfig) {
+        close()
+        initialized = false
+        dbConfig = newConfig
+        initialize()
+    }
+
+    @Synchronized
+    fun checkpointSqliteIfActive() {
+        if (isMysql) return
+        try {
+            connection?.takeIf { !it.isClosed }?.createStatement()?.use { stmt ->
+                stmt.execute("PRAGMA wal_checkpoint(PASSIVE);")
+            }
+        } catch (_: SQLException) {
+        }
+    }
 
     private fun sqlMax(a: String, b: String): String = if (isMysql) "GREATEST($a, $b)" else "MAX($a, $b)"
     private fun sqlMin(a: String, b: String): String = if (isMysql) "LEAST($a, $b)" else "MIN($a, $b)"

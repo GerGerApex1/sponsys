@@ -25,6 +25,8 @@ import me.gergerapex1.sponsys.database.DatabaseConfig
 import me.gergerapex1.sponsys.database.DatabaseConnector
 import me.gergerapex1.sponsys.database.DatabaseMethod
 import me.gergerapex1.sponsys.database.DatabaseManager
+import me.gergerapex1.sponsys.database.DatabaseMigrator
+import me.gergerapex1.sponsys.database.MigrationResult
 import me.gergerapex1.sponsys.hook.geyser.BedrockUtil
 import me.gergerapex1.sponsys.hook.geyser.GeyserGlobalApi
 import me.gergerapex1.sponsys.service.PenaltySeverity
@@ -48,6 +50,7 @@ import java.time.Duration
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Velocity proxy entrypoint for SponSys.
@@ -104,6 +107,7 @@ class SponsysVelocity @Inject constructor(
     private var pollTask: ScheduledTask? = null
     private var reminderTask: ScheduledTask? = null
     private var expiryTask: ScheduledTask? = null
+    private val migrationInProgress = AtomicBoolean(false)
 
     @Subscribe
     fun onProxyInitialize(event: ProxyInitializeEvent) {
@@ -1136,15 +1140,102 @@ class SponsysVelocity @Inject constructor(
                     source.sendMessage(mm.deserialize("<yellow>Moved ${target.username} to Limbo.</yellow>"))
                 }
 
+                "migrate", "migratedb" -> handleVelocityMigrate(source, args)
+
                 else -> {
                     source.sendMessage(mm.deserialize("<gold><bold>SponSys Velocity Commands:</bold></gold>"))
                     source.sendMessage(mm.deserialize("<yellow>/vtrust status</yellow> <gray>- View Velocity & Limbo status</gray>"))
                     source.sendMessage(mm.deserialize("<yellow>/vtrust check <player></yellow> <gray>- Check if a player is whitelisted</gray>"))
                     source.sendMessage(mm.deserialize("<yellow>/vtrust sendmain <player></yellow> <gray>- Move a player to the main server</gray>"))
                     source.sendMessage(mm.deserialize("<yellow>/vtrust sendlimbo <player></yellow> <gray>- Move a player to Limbo</gray>"))
+                    source.sendMessage(mm.deserialize("<yellow>/vtrust migrate [overwrite]</yellow> <gray>- Migrate SQLite trustData.db to MySQL</gray>"))
                     source.sendMessage(mm.deserialize("<yellow>/vtrust reload</yellow> <gray>- Reload Velocity config.yml</gray>"))
                 }
             }
+        }
+
+        private fun handleVelocityMigrate(source: com.velocitypowered.api.command.CommandSource, args: Array<String>) {
+            val modeArg = args.getOrNull(1)?.lowercase()
+            val overwrite = when (modeArg) {
+                null, "merge", "upsert" -> false
+                "overwrite", "--overwrite", "replace" -> true
+                else -> {
+                    source.sendMessage(mm.deserialize("<red>Usage: /vtrust migrate [overwrite]</red>"))
+                    return
+                }
+            }
+
+            config.load()
+            val mysqlUrl = config.dbUrl.trim()
+            if (mysqlUrl.isBlank()) {
+                source.sendMessage(mm.deserialize("<red><bold>[SponSys Velocity]</bold> MySQL is not configured in Velocity's <yellow>plugins/sponsys/config.yml</yellow>!</red>"))
+                source.sendMessage(mm.deserialize("<gray>1. Set <aqua>settings.database.url</aqua> (or <aqua>velocity.database.url</aqua>), <aqua>username</aqua>, and <aqua>password</aqua>.</gray>"))
+                source.sendMessage(mm.deserialize("<gray>2. Run <yellow>/vtrust migrate</yellow> (or <yellow>/vtrust migrate overwrite</yellow>).</gray>"))
+                return
+            }
+
+            val sqliteFile = resolveVelocitySqliteFile(requireWritable = false)
+                ?: dataDirectory.resolve("trustData.db").toFile().takeIf { it.isFile }
+            if (sqliteFile == null || !sqliteFile.isFile) {
+                source.sendMessage(
+                    mm.deserialize(
+                        "<red><bold>[SponSys Velocity]</bold> SQLite file not found! Checked <yellow>${config.sqliteFile}</yellow> and <yellow>${dataDirectory.resolve("trustData.db").toAbsolutePath()}</yellow>.</red>"
+                    )
+                )
+                return
+            }
+
+            if (!migrationInProgress.compareAndSet(false, true)) {
+                source.sendMessage(mm.deserialize("<yellow>A database migration is already in progress. Please wait...</yellow>"))
+                return
+            }
+
+            val actor = (source as? Player)?.username ?: "VELOCITY_CONSOLE"
+            val modeLabel = if (overwrite) "OVERWRITE" else "MERGE / UPSERT"
+            source.sendMessage(mm.deserialize("<gold><bold>[SponSys Velocity]</bold></gold> <yellow>Starting SQLite -> MySQL migration <gray>[$modeLabel]</gray> from <aqua>${sqliteFile.absolutePath}</aqua>...</yellow>"))
+
+            proxy.scheduler.buildTask(this@SponsysVelocity, Runnable {
+                val result = try {
+                    db?.checkpointSqliteIfActive()
+                    DatabaseMigrator.migrateSqliteToMysql(
+                        sqliteFile = sqliteFile,
+                        mysqlUrl = mysqlUrl,
+                        mysqlUsername = config.dbUsername,
+                        mysqlPassword = config.dbPassword,
+                        actor = actor,
+                        overwrite = overwrite,
+                        logInfo = { logger.info(it) },
+                        logError = { logger.error(it) }
+                    )
+                } finally {
+                    migrationInProgress.set(false)
+                }
+
+                when (result) {
+                    is MigrationResult.Success -> {
+                        reload()
+                        source.sendMessage(
+                            mm.deserialize(
+                                "<gold><bold>[SponSys Velocity]</bold></gold> <green>SQLite -> MySQL migration completed in <aqua>${result.durationMs}ms</aqua>! <gray>(${result.totalRows} total rows)</gray></green>"
+                            )
+                        )
+                        source.sendMessage(
+                            mm.deserialize(
+                                "<gray>Migrated: <aqua>${result.profiles}</aqua> profiles, " +
+                                        "<aqua>${result.sponsorships}</aqua> sponsorships, " +
+                                        "<aqua>${result.whitelistEntries}</aqua> whitelist entries, " +
+                                        "<aqua>${result.referralCodes}</aqua> referral codes, " +
+                                        "<aqua>${result.pendingReferrals}</aqua> web referrals, " +
+                                        "<aqua>${result.auditLogs}</aqua> audit logs.</gray>"
+                            )
+                        )
+                    }
+
+                    is MigrationResult.Failure -> {
+                        source.sendMessage(mm.deserialize("<red><bold>[SponSys Velocity]</bold> Migration failed: ${result.reason}</red>"))
+                    }
+                }
+            }).schedule()
         }
 
         private fun sendStatus(source: com.velocitypowered.api.command.CommandSource) {
@@ -1199,14 +1290,17 @@ class SponsysVelocity @Inject constructor(
             return when (args.size) {
                 0, 1 -> {
                     val prefix = args.firstOrNull().orEmpty()
-                    listOf("status", "check", "sendmain", "sendlimbo", "reload")
+                    listOf("status", "check", "sendmain", "sendlimbo", "migrate", "reload")
                         .filter { it.startsWith(prefix, ignoreCase = true) }
                 }
                 2 -> {
-                    if (args[0].lowercase() in listOf("check", "sendmain", "sendlimbo")) {
-                        proxy.allPlayers.map { it.username }
+                    when (args[0].lowercase()) {
+                        "check", "sendmain", "sendlimbo" -> proxy.allPlayers.map { it.username }
                             .filter { it.startsWith(args[1], ignoreCase = true) }
-                    } else emptyList()
+                        "migrate", "migratedb" -> listOf("overwrite")
+                            .filter { it.startsWith(args[1], ignoreCase = true) }
+                        else -> emptyList()
+                    }
                 }
                 else -> emptyList()
             }

@@ -2,6 +2,8 @@ package me.gergerapex1.sponsys.commands
 
 import me.gergerapex1.sponsys.Sponsys
 import me.gergerapex1.sponsys.database.DatabaseManager
+import me.gergerapex1.sponsys.database.DatabaseMigrator
+import me.gergerapex1.sponsys.database.MigrationResult
 import me.gergerapex1.sponsys.database.data.TrustProfile
 import me.gergerapex1.sponsys.gui.TrustGui
 import me.gergerapex1.sponsys.service.PenaltySeverity
@@ -16,6 +18,8 @@ import org.bukkit.command.CommandExecutor
 import org.bukkit.command.CommandSender
 import org.bukkit.command.TabCompleter
 import org.bukkit.entity.Player
+import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 class TrustCommand(
     private val plugin: Sponsys,
@@ -23,6 +27,8 @@ class TrustCommand(
     private val service: TrustService,
     private val gui: TrustGui
 ) : CommandExecutor, TabCompleter {
+
+    private val migrationInProgress = AtomicBoolean(false)
 
     override fun onCommand(sender: CommandSender, command: Command, label: String, args: Array<out String>): Boolean {
         if (args.isEmpty()) {
@@ -44,6 +50,7 @@ class TrustCommand(
             "graduate" -> handleGraduate(sender, args)
             "changesponsor" -> handleChangeSponsor(sender, args)
             "whitelist" -> handleWhitelist(sender, args)
+            "migrate", "migratedb" -> handleMigrate(sender, args)
             "reload" -> handleReload(sender)
             "help" -> sendHelp(sender)
             else -> sendHelp(sender)
@@ -375,6 +382,107 @@ class TrustCommand(
         sender.sendMessage(plugin.mm.deserialize("<green>TrustSponsor config reloaded and web server restarted."))
     }
 
+    private fun handleMigrate(sender: CommandSender, args: Array<out String>) {
+        if (!sender.hasPermission("trustsponsor.admin")) {
+            sender.sendMessage(plugin.mm.deserialize("<red>No permission."))
+            return
+        }
+
+        val modeArg = args.getOrNull(1)?.lowercase()
+        val overwrite = when (modeArg) {
+            null, "merge", "upsert" -> false
+            "overwrite", "--overwrite", "replace" -> true
+            else -> {
+                sender.sendMessage(plugin.mm.deserialize("<red>Usage: /sponsor migrate [overwrite]"))
+                return
+            }
+        }
+
+        // Reload config.yml from disk first so newly added MySQL settings work without restarting first
+        plugin.reloadConfig()
+        val mysqlUrl = plugin.config.getString("settings.database.url").orEmpty().trim()
+        val mysqlUser = plugin.config.getString("settings.database.username").orEmpty()
+        val mysqlPass = plugin.config.getString("settings.database.password").orEmpty()
+
+        if (mysqlUrl.isBlank()) {
+            sender.sendMessage(plugin.mm.deserialize("<red><bold>[TRUST]</bold> MySQL is not configured in <yellow>plugins/sponsys/config.yml</yellow>!"))
+            sender.sendMessage(plugin.mm.deserialize("<gray>1. Set <aqua>settings.database.url</aqua> (e.g. <white>jdbc:mysql://127.0.0.1:3306/sponsys</white>), <aqua>username</aqua>, and <aqua>password</aqua>."))
+            sender.sendMessage(plugin.mm.deserialize("<gray>2. Run <yellow>/sponsor migrate</yellow> (or <yellow>/sponsor migrate overwrite</yellow> to clear existing MySQL data first)."))
+            return
+        }
+
+        val sqliteFile = File(plugin.dataFolder, "trustData.db")
+        if (!sqliteFile.isFile) {
+            sender.sendMessage(plugin.mm.deserialize("<red><bold>[TRUST]</bold> SQLite file not found at <yellow>${sqliteFile.absolutePath}</yellow>."))
+            return
+        }
+
+        if (!migrationInProgress.compareAndSet(false, true)) {
+            sender.sendMessage(plugin.mm.deserialize("<yellow>A database migration is already in progress. Please wait..."))
+            return
+        }
+
+        val modeLabel = if (overwrite) "OVERWRITE (clearing target MySQL tables first)" else "MERGE / UPSERT"
+        sender.sendMessage(plugin.mm.deserialize("<gold><bold>[TRUST]</bold> <yellow>Starting SQLite -> MySQL migration <gray>[$modeLabel]</gray>..."))
+        val actor = sender.name
+
+        Bukkit.getScheduler().runTaskAsynchronously(plugin, Runnable {
+            val result = try {
+                db.checkpointSqliteIfActive()
+                DatabaseMigrator.migrateSqliteToMysql(
+                    sqliteFile = sqliteFile,
+                    mysqlUrl = mysqlUrl,
+                    mysqlUsername = mysqlUser,
+                    mysqlPassword = mysqlPass,
+                    actor = actor,
+                    overwrite = overwrite,
+                    logInfo = { plugin.logger.info(it) },
+                    logError = { plugin.logger.severe(it) }
+                )
+            } finally {
+                migrationInProgress.set(false)
+            }
+
+            if (!plugin.isEnabled) return@Runnable
+            Bukkit.getScheduler().runTask(plugin, Runnable {
+                when (result) {
+                    is MigrationResult.Success -> {
+                        plugin.reloadEverything()
+                        // Ensure currently online players have profiles & fresh caches on the new MySQL connection
+                        for (online in Bukkit.getOnlinePlayers()) {
+                            db.ensureProfile(online.uniqueId, online.name)
+                            plugin.placeholderHook.invalidateCache(online.uniqueId)
+                            plugin.luckPermsHook.onTrustChanged(online.uniqueId)
+                        }
+                        sender.sendMessage(
+                            plugin.mm.deserialize(
+                                "<gold><bold>[TRUST]</bold> <green>SQLite -> MySQL migration completed in <aqua>${result.durationMs}ms</aqua>! " +
+                                        "<gray>(${result.totalRows} total rows)</gray>"
+                            )
+                        )
+                        sender.sendMessage(
+                            plugin.mm.deserialize(
+                                "<gray>Migrated: <aqua>${result.profiles}</aqua> profiles, " +
+                                        "<aqua>${result.sponsorships}</aqua> sponsorships, " +
+                                        "<aqua>${result.whitelistEntries}</aqua> whitelist entries, " +
+                                        "<aqua>${result.referralCodes}</aqua> referral codes, " +
+                                        "<aqua>${result.pendingReferrals}</aqua> web referrals, " +
+                                        "<aqua>${result.auditLogs}</aqua> audit logs."
+                            )
+                        )
+                        if (db.isUsingMysql && db.isConnected) {
+                            sender.sendMessage(plugin.mm.deserialize("<green>Active database connection has been switched to MySQL automatically!"))
+                        }
+                    }
+
+                    is MigrationResult.Failure -> {
+                        sender.sendMessage(plugin.mm.deserialize("<red><bold>[TRUST]</bold> Migration failed: ${result.reason}"))
+                    }
+                }
+            })
+        })
+    }
+
     private fun sendHelp(sender: CommandSender) {
         sender.sendMessage(plugin.mm.deserialize("<gold><bold>Trust & Sponsorship Commands:</bold>"))
         sender.sendMessage(plugin.mm.deserialize("<yellow>/sponsor gui <gray>- Open the interactive trust menu"))
@@ -390,6 +498,7 @@ class TrustCommand(
             sender.sendMessage(plugin.mm.deserialize("<red>/sponsor penalize <player> <WARN|TEMPBAN|PERMBAN> [reason] <gray>- Trigger collateral penalty"))
             sender.sendMessage(plugin.mm.deserialize("<red>/sponsor setscore <player> <0-100> <gray>- Set a player's Trust Score"))
             sender.sendMessage(plugin.mm.deserialize("<red>/sponsor graduate <player> <gray>- Force-graduate a sponsorship"))
+            sender.sendMessage(plugin.mm.deserialize("<red>/sponsor migrate [overwrite] <gray>- Migrate SQLite trustData.db to MySQL"))
             sender.sendMessage(plugin.mm.deserialize("<red>/sponsor reload <gray>- Reload config & restart web server"))
         }
     }
@@ -404,13 +513,16 @@ class TrustCommand(
         return when (args.size) {
             1 -> buildList {
                 addAll(listOf("gui", "vouch", "revoke", "status", "tree", "code", "web", "help"))
-                if (admin) addAll(listOf("changesponsor", "whitelist", "penalize", "setscore", "graduate", "reload"))
+                if (admin) addAll(listOf("changesponsor", "whitelist", "penalize", "setscore", "graduate", "migrate", "reload"))
             }.filter { it.startsWith(args[0], ignoreCase = true) }
 
             2 -> when (args[0].lowercase()) {
                 "code", "referral" -> listOf("reset").filter { it.startsWith(args[1], ignoreCase = true) }
                 "whitelist" -> if (admin) {
                     listOf("add", "remove", "list", "on", "off", "status").filter { it.startsWith(args[1], ignoreCase = true) }
+                } else emptyList()
+                "migrate", "migratedb" -> if (admin) {
+                    listOf("overwrite").filter { it.startsWith(args[1], ignoreCase = true) }
                 } else emptyList()
                 "gui", "menu", "web", "reload", "help" -> emptyList()
                 else -> null // default: online player names

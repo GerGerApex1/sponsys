@@ -148,6 +148,9 @@ class Sponsys : JavaPlugin() {
     fun reloadEverything() {
         reloadConfig()
         ensureAdminToken()
+        if (::db.isInitialized) {
+            db.reconfigureAndReconnect(buildDatabaseConfig())
+        }
         if (::luckPermsHook.isInitialized) {
             luckPermsHook.shutdown()
         }

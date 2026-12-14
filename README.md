@@ -15,7 +15,7 @@ Chain-of-trust player sponsorship, whitelist registration, and web dashboard plu
   - **LibertyBans** (API hook, proxy commands, and shared database sync)
   - **LuckPerms** (dynamic contexts including `sponsys:platform` and optional tier group sync)
   - **PlaceholderAPI** (trust score, tier, sponsorship, and Bedrock platform placeholders)
-- **Database Support**: SQLite (WAL mode) and MySQL/MariaDB.
+- **Database Support**: SQLite (WAL mode) and MySQL/MariaDB, with built-in one-command migration (`/sponsor migrate` / `/vtrust migrate`).
 
 ## Build
 
