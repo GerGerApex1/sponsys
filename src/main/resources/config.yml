@@ -59,6 +59,12 @@ whitelist:
 
 web:
   enabled: true
+  # Choose which server platform runs the embedded web dashboard & API ("PAPER" or "VELOCITY"):
+  # - "PAPER": Runs the web server on your Paper backend server (default; works standalone or with Velocity).
+  # - "VELOCITY": Runs the web server directly on your Velocity proxy instead of Paper.
+  #   When set to "VELOCITY", share a database between Paper and Velocity via settings.database (MySQL/MariaDB)
+  #   or velocity.database.sqlite-file (same-machine SQLite). Paper will automatically skip starting its own web server!
+  host-on: "PAPER"
   # Interface to bind. Use 127.0.0.1 when running behind a reverse proxy (nginx / Caddy).
   host: "0.0.0.0"
   port: 8080
@@ -241,4 +247,42 @@ velocity:
     whitelisted-subtitle: "<yellow>Sending you to <aqua><main_server></aqua>...</yellow>"
     blocked-server-switch: "<red><bold>[WHITELIST]</bold> You cannot join <yellow><main_server></yellow> until you are whitelisted at <aqua><underlined><click:open_url:'<url>'><url></click></underlined></aqua>!</red>"
     removed-to-limbo: "<red><bold>[WHITELIST]</bold> You have been removed from the whitelist and moved to Limbo.</red>"
+
+# ============================================================
+#  GeyserMC & Floodgate (Bedrock Edition) Integration
+# ============================================================
+# Works on standalone Paper (Geyser-Spigot / floodgate) AND Velocity networks
+# (Geyser-Velocity + floodgate on Velocity, optionally with floodgate on Paper).
+geyser:
+  # Enable GeyserMC / Bedrock Edition support across menus, whitelist, web dashboard, and Velocity Limbo.
+  enabled: true
+
+  # Username prefix configured in Floodgate's config.yml (default: ".").
+  # When Floodgate is installed on the same server/proxy, Sponsys auto-detects the live prefix from Floodgate API
+  # and falls back to this value when Floodgate is only on the proxy or not installed.
+  username-prefix: "."
+
+  # Whether Floodgate replaces spaces in Xbox Gamertags with underscores (matches Floodgate's replace-spaces: true).
+  replace-spaces: true
+
+  # Use native Bedrock Cumulus Forms instead of Chest GUIs when Bedrock players run /sponsor, /sponsor gui, or /sponsor vouch.
+  use-bedrock-forms: true
+
+  # On Velocity, show a native Bedrock Form popup when an unwhitelisted Bedrock player enters Limbo
+  # with the registration URL and their exact username.
+  limbo-form: true
+
+  # Resolve Bedrock Xbox Gamertags to Floodgate UUIDs via Floodgate API / Geyser Global API (api.geysermc.org)
+  # during website registration and /sponsor whitelist add.
+  xbox-lookup: true
+
+  # If a Bedrock player linked their account via Geyser Global Linking (link.geysermc.org),
+  # automatically resolve and whitelist their linked Java UUID & username.
+  resolve-global-links: true
+
+  # Optional Bedrock connection info shown on the website registration success screen.
+  # Leave bedrock-address empty to reuse web.server-address.
+  bedrock-address: ""
+  bedrock-port: 19132
+
 

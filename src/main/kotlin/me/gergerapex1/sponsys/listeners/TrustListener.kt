@@ -18,6 +18,7 @@ import org.bukkit.event.player.PlayerInteractEvent
 import org.bukkit.event.player.PlayerJoinEvent
 import org.bukkit.event.player.PlayerLoginEvent
 import org.bukkit.event.player.PlayerQuitEvent
+import java.util.concurrent.TimeUnit
 
 class TrustListener(
     private val plugin: Sponsys,
@@ -40,7 +41,8 @@ class TrustListener(
         // Server operators always bypass whitelist
         if (Bukkit.getOfflinePlayer(uuid).isOp) return
 
-        if (!db.isWhitelisted(uuid, name)) {
+        val candidates = plugin.geyserHook.candidateNames(name)
+        if (!db.isWhitelisted(uuid, name, candidates)) {
             val url = getPublicUrl()
             val rawMsg = plugin.config.getString(
                 "whitelist.kick-message",
@@ -55,6 +57,19 @@ class TrustListener(
                 Placeholder.unparsed("player", name)
             )
             event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_WHITELIST, kickMsg)
+        } else if (
+            Bukkit.hasWhitelist() &&
+            plugin.config.getBoolean("whitelist.sync-bukkit-whitelist", true) &&
+            !Bukkit.isPrimaryThread() &&
+            !Bukkit.getOfflinePlayer(uuid).isWhitelisted
+        ) {
+            // Ensure players whitelisted via Velocity's web server while Paper was empty are added to Paper's native whitelist before PlayerList checks it.
+            try {
+                Bukkit.getScheduler().callSyncMethod(plugin) {
+                    plugin.geyserHook.syncBukkitWhitelist(uuid, name, true)
+                }.get(3, TimeUnit.SECONDS)
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -71,7 +86,8 @@ class TrustListener(
             return
         }
 
-        if (!db.isWhitelisted(player.uniqueId, player.name)) {
+        val candidates = plugin.geyserHook.candidateNames(player.name)
+        if (!db.isWhitelisted(player.uniqueId, player.name, candidates)) {
             val url = getPublicUrl()
             val rawMsg = plugin.config.getString(
                 "whitelist.kick-message",
@@ -93,11 +109,13 @@ class TrustListener(
     fun onJoin(event: PlayerJoinEvent) {
         val player = event.player
 
+        val candidates = plugin.geyserHook.candidateNames(player.name)
+
         if (plugin.config.getBoolean("whitelist.enabled", true) &&
             !player.isOp &&
             !player.hasPermission("trustsponsor.whitelist.bypass") &&
             !player.hasPermission("trustsponsor.admin") &&
-            !db.isWhitelisted(player.uniqueId, player.name)
+            !db.isWhitelisted(player.uniqueId, player.name, candidates)
         ) {
             val url = getPublicUrl()
             val rawMsg = plugin.config.getString(
@@ -126,6 +144,20 @@ class TrustListener(
 
         plugin.onlinePlayers += player.uniqueId
         db.ensureProfile(player.uniqueId, player.name)
+
+        // If this player matched whitelist by username (e.g., registered while Geyser/Mojang API was down),
+        // upgrade their whitelist row to their real Floodgate/Java UUID and sync Paper's whitelist.
+        if (db.syncWhitelistUuid(player.uniqueId, player.name, candidates)) {
+            plugin.geyserHook.syncBukkitWhitelist(player.uniqueId, player.name, true)
+        }
+
+        // Cache Floodgate-uploaded Bedrock skin texture hash for web dashboard avatars
+        if (plugin.geyserHook.isBedrockPlayer(player)) {
+            plugin.geyserHook.cacheOnlineBedrockSkin(player)
+            Bukkit.getScheduler().runTaskLater(plugin, Runnable {
+                if (player.isOnline) plugin.geyserHook.cacheOnlineBedrockSkin(player)
+            }, 40L)
+        }
 
         // Sync LuckPerms tier if group sync on join is enabled
         if (plugin.config.getBoolean("luckperms.group-sync.sync-on-join", true)) {

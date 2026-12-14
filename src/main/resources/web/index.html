@@ -62,7 +62,7 @@
             return {
                 // ---------------- global ----------------
                 tab: 'players',
-                config: { serverName: 'Minecraft Server', serverAddress: '', memberThreshold: 20, sponsorThreshold: 50, graduationMinutes: 1200, referralExpiryDays: 7, whitelistEnabled: true, requireReferral: false, penalties: {} },
+                config: { serverName: 'Minecraft Server', serverAddress: '', memberThreshold: 20, sponsorThreshold: 50, graduationMinutes: 1200, referralExpiryDays: 7, whitelistEnabled: true, requireReferral: false, geyserEnabled: true, bedrockPrefix: '.', bedrockReplaceSpaces: true, bedrockAddress: '', bedrockPort: 19132, penalties: {} },
                 players: [],
                 tree: { nodes: [], edges: [] },
                 loading: true,
@@ -80,7 +80,7 @@
                 selected: null,
 
                 // ---------------- register tab ----------------
-                reg: { username: '', code: '', discord: '' },
+                reg: { username: '', platform: 'java', code: '', discord: '' },
                 lookup: { state: 'idle', data: null, message: '' },
                 lookupTimer: null,
                 regBusy: false,
@@ -108,6 +108,8 @@
                 async init() {
                     const params = new URLSearchParams(location.search);
                     const ref = params.get('ref') || params.get('code');
+                    const edition = (params.get('platform') || params.get('edition') || '').toLowerCase();
+                    if (edition === 'bedrock' || edition === 'be') this.reg.platform = 'bedrock';
                     const hash = location.hash.replace('#', '');
                     if (['players', 'register', 'admin'].includes(hash)) this.tab = hash;
                     if (ref) { this.tab = 'register'; this.reg.code = ref; this.onCodeInput(); }
@@ -164,7 +166,19 @@
                 // =====================================================================
                 // Helpers
                 // =====================================================================
-                avatar(idOrName, size = 32) { return `https://mc-heads.net/avatar/${encodeURIComponent(idOrName)}/${size}`; },
+                isBedrockUuid(uuid) { return /^00000000-0000-0000-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(uuid || '')); },
+                xuidFromUuid(uuid) {
+                    const s = String(uuid || '').replace(/-/g, '');
+                    if (!/^0{16}[0-9a-f]{16}$/i.test(s)) return null;
+                    try { return BigInt('0x' + s.slice(16)).toString(); } catch (_) { return null; }
+                },
+                avatar(idOrName, size = 32, xuid = null) {
+                    const resolvedXuid = xuid || this.xuidFromUuid(idOrName);
+                    if (resolvedXuid) return `/api/bedrock-avatar/${encodeURIComponent(resolvedXuid)}/${size}`;
+                    const clean = String(idOrName || '').trim();
+                    if (!clean || !/^[A-Za-z0-9_-]{3,36}$/.test(clean)) return `https://mc-heads.net/avatar/MHF_Steve/${size}`;
+                    return `https://mc-heads.net/avatar/${encodeURIComponent(clean)}/${size}`;
+                },
                 formatPlaytime(m) { m = m || 0; const h = Math.floor(m / 60); return h > 0 ? `${h}h ${m % 60}m` : `${m}m`; },
                 tierClass(t) { return TIER_STYLES[t] || TIER_STYLES.UNVERIFIED; },
                 statusClass(s) { return STATUS_STYLES[s] || 'bg-slate-500/15 text-slate-300 ring-slate-500/30'; },
@@ -274,7 +288,10 @@
                                     style: {
                                         'width': 46, 'height': 46, 'shape': 'round-rectangle',
                                         'background-color': '#1d2538',
-                                        'background-image': ele => `https://mc-heads.net/avatar/${ele.id()}/64`,
+                                        'background-image': ele => {
+                                            const xuid = ele.data('xuid') || this.xuidFromUuid(ele.id());
+                                            return xuid ? `/api/bedrock-avatar/${encodeURIComponent(xuid)}/64` : `https://mc-heads.net/avatar/${ele.id()}/64`;
+                                        },
                                         'background-fit': 'cover',
                                         'background-image-crossorigin': 'null',
                                         'border-width': 4,
@@ -365,7 +382,37 @@
                 // =====================================================================
                 // Registration
                 // =====================================================================
-                get usernameValid() { return /^[A-Za-z0-9_]{3,16}$/.test(this.reg.username.trim()); },
+                stripBedrockPrefix(raw) {
+                    let s = String(raw || '').trim();
+                    if (/^bedrock:/i.test(s)) s = s.slice(8).trim();
+                    else if (/^be:/i.test(s)) s = s.slice(3).trim();
+                    const prefix = this.config.bedrockPrefix || '';
+                    if (prefix && s.startsWith(prefix)) s = s.slice(prefix.length).trim();
+                    return s;
+                },
+                onUsernameInput() {
+                    if (!this.config.geyserEnabled) return;
+                    const raw = this.reg.username.trim();
+                    const prefix = this.config.bedrockPrefix || '';
+                    if ((prefix && raw.startsWith(prefix)) || /^bedrock:/i.test(raw) || /^be:/i.test(raw) || raw.includes(' ')) {
+                        this.reg.platform = 'bedrock';
+                    }
+                },
+                get formattedBedrockPreview() {
+                    const clean = this.stripBedrockPrefix(this.reg.username);
+                    if (!clean) return '';
+                    const prefix = this.config.bedrockPrefix || '';
+                    const body = this.config.bedrockReplaceSpaces ? clean.replace(/ /g, '_') : clean;
+                    return (prefix + body).slice(0, 16);
+                },
+                get usernameValid() {
+                    const raw = this.reg.username.trim();
+                    if (this.config.geyserEnabled && this.reg.platform === 'bedrock') {
+                        const clean = this.stripBedrockPrefix(raw);
+                        return clean.length >= 3 && clean.length <= 16 && /^[A-Za-z0-9_ -]{3,16}$/.test(clean) && /[A-Za-z0-9]/.test(clean);
+                    }
+                    return /^[A-Za-z0-9_]{3,16}$/.test(raw);
+                },
 
                 onCodeInput() {
                     clearTimeout(this.lookupTimer);
@@ -383,7 +430,12 @@
 
                 async submitRegistration() {
                     this.regError = '';
-                    if (!this.usernameValid) { this.regError = 'Enter a valid Minecraft username (3-16 letters, numbers or underscores).'; return; }
+                    if (!this.usernameValid) {
+                        this.regError = this.reg.platform === 'bedrock'
+                            ? 'Enter a valid Xbox / Bedrock Gamertag (3-16 characters: letters, numbers, spaces, underscores or hyphens).'
+                            : 'Enter a valid Minecraft Java username (3-16 letters, numbers or underscores).';
+                        return;
+                    }
                     if (this.config.requireReferral && !this.reg.code.trim()) { this.regError = 'A referral code or sponsor username is required.'; return; }
                     if (this.reg.code.trim() && this.lookup.state === 'invalid') { this.regError = this.lookup.message || 'Invalid referral code or sponsor.'; return; }
                     this.regBusy = true;
@@ -393,6 +445,7 @@
                             headers: { 'Content-Type': 'application/json' },
                             body: JSON.stringify({
                                 minecraftUsername: this.reg.username.trim(),
+                                platform: this.config.geyserEnabled ? this.reg.platform : 'java',
                                 referralCode: this.reg.code.trim() || null,
                                 discordTag: this.reg.discord.trim() || null
                             })
@@ -408,7 +461,7 @@
 
                 resetRegistration() {
                     this.regSuccess = null; this.regError = '';
-                    this.reg = { username: '', code: '', discord: '' };
+                    this.reg = { username: '', platform: this.reg.platform || 'java', code: '', discord: '' };
                     this.lookup = { state: 'idle', data: null, message: '' };
                 },
 
@@ -655,11 +708,14 @@
                                     <td class="px-4 py-2.5">
                                         <div class="flex items-center gap-3">
                                             <div class="relative shrink-0">
-                                                <img :src="avatar(p.uuid, 32)" :alt="p.username" class="w-8 h-8 rounded-md pixel bg-ink-700" loading="lazy">
+                                                <img :src="avatar(p.uuid, 32, p.xuid)" :alt="p.username" class="w-8 h-8 rounded-md pixel bg-ink-700" loading="lazy">
                                                 <span x-show="p.online" class="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full bg-emerald-400 ring-2 ring-ink-900"></span>
                                             </div>
                                             <div class="min-w-0">
-                                                <p class="font-semibold truncate" x-text="p.username"></p>
+                                                <div class="flex items-center gap-1.5">
+                                                    <p class="font-semibold truncate" x-text="p.username"></p>
+                                                    <span x-show="p.bedrock || isBedrockUuid(p.uuid)" class="shrink-0 text-[9px] font-bold px-1.5 py-px rounded bg-teal-500/15 text-teal-300 ring-1 ring-teal-500/30" title="Bedrock Edition (GeyserMC)">BE</span>
+                                                </div>
                                                 <span class="inline-block mt-0.5 text-[10px] font-bold px-1.5 py-px rounded ring-1" :class="tierClass(p.tier)" x-text="p.tier"></span>
                                             </div>
                                         </div>
@@ -735,9 +791,12 @@
                             <template x-if="selected">
                                 <div>
                                     <div class="flex items-center gap-3">
-                                        <img :src="avatar(selected.uuid, 48)" class="w-12 h-12 rounded-lg pixel" alt="">
+                                        <img :src="avatar(selected.uuid, 48, selected.xuid)" class="w-12 h-12 rounded-lg pixel" alt="">
                                         <div class="min-w-0">
-                                            <p class="font-bold truncate" x-text="selected.username"></p>
+                                            <div class="flex items-center gap-1.5">
+                                                <p class="font-bold truncate" x-text="selected.username"></p>
+                                                <span x-show="selected.bedrock || isBedrockUuid(selected.uuid)" class="shrink-0 text-[9px] font-bold px-1.5 py-px rounded bg-teal-500/15 text-teal-300 ring-1 ring-teal-500/30">BE</span>
+                                            </div>
                                             <span class="text-[10px] font-bold px-1.5 py-px rounded ring-1" :class="tierClass(selected.tier)" x-text="selected.tier"></span>
                                         </div>
                                         <button @click="clearSelection()" class="ml-auto text-slate-500 hover:text-slate-200" aria-label="Close">✕</button>
@@ -777,15 +836,38 @@
                 <div class="md:col-span-3 glass rounded-2xl p-6">
                     <template x-if="!regSuccess">
                         <form @submit.prevent="submitRegistration()" class="space-y-5" novalidate>
+                            <div x-show="config.geyserEnabled">
+                                <label class="block text-sm font-semibold mb-1.5">Minecraft edition</label>
+                                <div class="grid grid-cols-2 gap-2 p-1 rounded-xl bg-ink-900 ring-1 ring-white/10">
+                                    <button type="button" @click="reg.platform = 'java'"
+                                            :class="reg.platform === 'java' ? 'bg-blue-600 text-white shadow' : 'text-slate-400 hover:text-slate-100'"
+                                            class="py-2 px-3 rounded-lg text-sm font-semibold transition">
+                                        Java Edition
+                                    </button>
+                                    <button type="button" @click="reg.platform = 'bedrock'"
+                                            :class="reg.platform === 'bedrock' ? 'bg-teal-600 text-white shadow' : 'text-slate-400 hover:text-slate-100'"
+                                            class="py-2 px-3 rounded-lg text-sm font-semibold transition">
+                                        Bedrock (Geyser)
+                                    </button>
+                                </div>
+                            </div>
+
                             <div>
-                                <label for="mc-name" class="block text-sm font-semibold mb-1.5">Minecraft username</label>
+                                <label for="mc-name" class="block text-sm font-semibold mb-1.5"
+                                       x-text="config.geyserEnabled && reg.platform === 'bedrock' ? 'Xbox / Bedrock Gamertag' : 'Minecraft username'"></label>
                                 <div class="flex items-center gap-3">
-                                    <img :src="avatar(usernameValid ? reg.username.trim() : 'MHF_Question', 40)" class="w-10 h-10 rounded-lg pixel bg-ink-700 shrink-0" alt="">
-                                    <input id="mc-name" x-model="reg.username" maxlength="16" autocomplete="off" spellcheck="false" placeholder="Steve"
+                                    <img :src="reg.platform === 'bedrock' ? avatar('MHF_Steve', 40) : avatar(usernameValid ? reg.username.trim() : 'MHF_Question', 40)" class="w-10 h-10 rounded-lg pixel bg-ink-700 shrink-0" alt="">
+                                    <input id="mc-name" x-model="reg.username" @input="onUsernameInput()" :maxlength="reg.platform === 'bedrock' ? 24 : 16" autocomplete="off" spellcheck="false"
+                                           :placeholder="config.geyserEnabled && reg.platform === 'bedrock' ? 'Your Xbox Gamertag (e.g. Cool Player)' : 'Steve'"
                                            class="flex-1 px-4 py-2.5 rounded-lg bg-ink-900 ring-1 focus:outline-none font-mono"
                                            :class="reg.username && !usernameValid ? 'ring-rose-500/60 focus:ring-rose-500' : 'ring-white/10 focus:ring-blue-500'">
                                 </div>
-                                <p x-show="reg.username && !usernameValid" class="text-xs text-rose-300 mt-1.5">3-16 characters: letters, numbers and underscores.</p>
+                                <p x-show="config.geyserEnabled && reg.platform === 'bedrock' && usernameValid && formattedBedrockPreview" class="text-xs text-teal-300 mt-1.5">
+                                    In-game username: <code class="font-mono font-bold" x-text="formattedBedrockPreview"></code>
+                                    <span class="text-slate-400">(auto-linked via Geyser / Floodgate)</span>
+                                </p>
+                                <p x-show="reg.username && !usernameValid" class="text-xs text-rose-300 mt-1.5"
+                                   x-text="reg.platform === 'bedrock' ? '3-16 characters: letters, numbers, spaces, underscores or hyphens.' : '3-16 characters: letters, numbers and underscores.'"></p>
                             </div>
 
                             <div>
@@ -820,13 +902,28 @@
 
                             <ol class="text-left mt-6 space-y-3">
                                 <li class="flex gap-3"><span class="w-7 h-7 shrink-0 rounded-full bg-blue-600 grid place-items-center font-bold text-sm">1</span>
-                                    <span>Launch Minecraft and log in as <b class="font-mono" x-text="regSuccess.minecraftUsername"></b>.</span></li>
+                                    <span x-show="regSuccess.platform !== 'bedrock'">Launch Minecraft Java Edition and log in as <b class="font-mono" x-text="regSuccess.minecraftUsername"></b>.</span>
+                                    <span x-show="regSuccess.platform === 'bedrock'">Launch Minecraft Bedrock Edition signed into Xbox as <b class="font-mono" x-text="regSuccess.bedrockGamertag || regSuccess.minecraftUsername"></b> (in-game name: <b class="font-mono" x-text="regSuccess.minecraftUsername"></b>).</span></li>
                                 <li class="flex gap-3"><span class="w-7 h-7 shrink-0 rounded-full bg-blue-600 grid place-items-center font-bold text-sm">2</span>
                                     <div class="flex-1">Add the server and connect:
-                                        <button x-show="regSuccess.serverAddress" @click="copy(regSuccess.serverAddress)"
-                                                class="mt-2 w-full flex items-center justify-between px-4 py-2.5 rounded-lg bg-ink-900 ring-1 ring-white/10 hover:ring-blue-500 font-mono">
-                                            <span x-text="regSuccess.serverAddress"></span><span class="text-xs text-slate-400">click to copy</span>
-                                        </button>
+                                        <template x-if="regSuccess.platform !== 'bedrock'">
+                                            <button x-show="regSuccess.serverAddress" @click="copy(regSuccess.serverAddress)"
+                                                    class="mt-2 w-full flex items-center justify-between px-4 py-2.5 rounded-lg bg-ink-900 ring-1 ring-white/10 hover:ring-blue-500 font-mono">
+                                                <span x-text="regSuccess.serverAddress"></span><span class="text-xs text-slate-400">click to copy</span>
+                                            </button>
+                                        </template>
+                                        <template x-if="regSuccess.platform === 'bedrock'">
+                                            <div class="mt-2 grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                                <button x-show="regSuccess.bedrockAddress || regSuccess.serverAddress" @click="copy(regSuccess.bedrockAddress || regSuccess.serverAddress)"
+                                                        class="sm:col-span-2 flex items-center justify-between px-4 py-2.5 rounded-lg bg-ink-900 ring-1 ring-white/10 hover:ring-teal-500 font-mono text-sm">
+                                                    <span x-text="regSuccess.bedrockAddress || regSuccess.serverAddress"></span><span class="text-xs text-slate-400">address</span>
+                                                </button>
+                                                <button @click="copy(String(regSuccess.bedrockPort || 19132))"
+                                                        class="flex items-center justify-between px-4 py-2.5 rounded-lg bg-ink-900 ring-1 ring-white/10 hover:ring-teal-500 font-mono text-sm">
+                                                    <span x-text="regSuccess.bedrockPort || 19132"></span><span class="text-xs text-slate-400">port</span>
+                                                </button>
+                                            </div>
+                                        </template>
                                     </div></li>
                                 <template x-if="regSuccess.hasSponsor">
                                     <li class="flex gap-3"><span class="w-7 h-7 shrink-0 rounded-full bg-blue-600 grid place-items-center font-bold text-sm">3</span>
@@ -929,7 +1026,7 @@
                         <button @click="adminView = 'audit'; loadOverview()" :class="adminView === 'audit' ? 'bg-ink-700 text-white' : 'text-slate-400'" class="px-4 py-1.5 rounded-lg">Audit log</button>
                     </div>
                     <div class="ml-auto flex items-center gap-2">
-                        <input x-model="staffName" maxlength="16" placeholder="Your IGN (for audit log)"
+                        <input x-model="staffName" maxlength="24" placeholder="Your IGN (for audit log)"
                                class="px-3 py-2 w-52 rounded-lg bg-ink-900 ring-1 ring-white/10 focus:ring-blue-500 focus:outline-none text-sm">
                         <button @click="logout()" class="px-3 py-2 rounded-lg bg-ink-800 hover:bg-rose-600/30 ring-1 ring-white/5 text-sm">Log out</button>
                     </div>
@@ -958,11 +1055,14 @@
                                     <td class="px-4 py-2.5">
                                         <div class="flex items-center gap-3">
                                             <div class="relative shrink-0">
-                                                <img :src="avatar(p.uuid, 32)" class="w-8 h-8 rounded-md pixel bg-ink-700" alt="" loading="lazy">
+                                                <img :src="avatar(p.uuid, 32, p.xuid)" class="w-8 h-8 rounded-md pixel bg-ink-700" alt="" loading="lazy">
                                                 <span x-show="p.online" class="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full bg-emerald-400 ring-2 ring-ink-900"></span>
                                             </div>
                                             <div>
-                                                <p class="font-semibold" x-text="p.username"></p>
+                                                <div class="flex items-center gap-1.5">
+                                                    <p class="font-semibold" x-text="p.username"></p>
+                                                    <span x-show="p.bedrock || isBedrockUuid(p.uuid)" class="text-[9px] font-bold px-1.5 py-px rounded bg-teal-500/15 text-teal-300 ring-1 ring-teal-500/30">BE</span>
+                                                </div>
                                                 <p class="text-[11px] text-slate-500 font-mono" x-text="p.uuid"></p>
                                             </div>
                                         </div>
@@ -1004,8 +1104,8 @@
                             <p class="text-xs text-slate-400">Players registered via website or manually added by staff.</p>
                         </div>
                         <form @submit.prevent="addWhitelistPlayer()" class="ml-auto flex items-center gap-2">
-                            <input x-model="whitelistTarget" placeholder="Username or UUID"
-                                   class="px-3 py-1.5 rounded-lg bg-ink-900 ring-1 ring-white/10 focus:ring-blue-500 focus:outline-none text-sm font-mono w-48">
+                            <input x-model="whitelistTarget" placeholder="Username, .BedrockName, or UUID"
+                                   class="px-3 py-1.5 rounded-lg bg-ink-900 ring-1 ring-white/10 focus:ring-blue-500 focus:outline-none text-sm font-mono w-60">
                             <button type="submit" :disabled="whitelistBusy || !whitelistTarget.trim()"
                                     class="px-3 py-1.5 rounded-lg font-semibold bg-blue-600 hover:bg-blue-500 text-sm disabled:opacity-40 transition">
                                 <span x-text="whitelistBusy ? 'Adding…' : 'Add to Whitelist'"></span>
@@ -1027,8 +1127,9 @@
                                 <tr>
                                     <td class="px-4 py-2.5">
                                         <div class="flex items-center gap-2">
-                                            <img :src="avatar(w.uuid, 24)" class="w-6 h-6 rounded pixel" alt="">
+                                            <img :src="avatar(w.uuid, 24, w.xuid)" class="w-6 h-6 rounded pixel" alt="">
                                             <span class="font-semibold" x-text="w.username"></span>
+                                            <span x-show="w.bedrock || isBedrockUuid(w.uuid)" class="text-[9px] font-bold px-1.5 py-px rounded bg-teal-500/15 text-teal-300 ring-1 ring-teal-500/30">BE</span>
                                         </div>
                                     </td>
                                     <td class="px-4 py-2.5 text-slate-300 font-mono text-xs" x-text="w.addedBy"></td>
@@ -1116,7 +1217,7 @@
     <div class="relative w-full max-w-md glass rounded-2xl p-6 shadow-2xl" x-transition>
         <template x-if="modal.player">
             <div class="flex items-center gap-3 mb-4">
-                <img :src="avatar(modal.player.uuid, 40)" class="w-10 h-10 rounded-lg pixel" alt="">
+                <img :src="avatar(modal.player.uuid, 40, modal.player.xuid)" class="w-10 h-10 rounded-lg pixel" alt="">
                 <div>
                     <p class="font-bold" x-text="modal.player.username"></p>
                     <p class="text-xs text-slate-400" x-text="`Trust ${modal.player.trustScore} · ${modal.player.sponsorName ? 'Sponsor: ' + modal.player.sponsorName : 'No sponsor'}`"></p>

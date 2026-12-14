@@ -2,6 +2,7 @@ package me.gergerapex1.sponsys.hook.velocity
 
 import com.google.common.io.ByteStreams
 import me.gergerapex1.sponsys.Sponsys
+import me.gergerapex1.sponsys.service.PenaltySeverity
 import net.kyori.adventure.text.Component
 import net.kyori.adventure.text.minimessage.tag.resolver.Placeholder
 import org.bukkit.Bukkit
@@ -100,7 +101,9 @@ class VelocityHook(private val plugin: Sponsys) : PluginMessageListener {
      * Returns true if the online player was handled by Velocity hook.
      */
     fun onPlayerUnwhitelisted(uuid: UUID, username: String): Boolean {
-        val online = Bukkit.getPlayer(uuid) ?: Bukkit.getPlayerExact(username)
+        val online = Bukkit.getPlayer(uuid)
+            ?: Bukkit.getPlayerExact(username)
+            ?: plugin.geyserHook.candidateNames(username).firstNotNullOfOrNull { Bukkit.getPlayerExact(it) }
 
         if (isEnabled) {
             val carrier = online ?: Bukkit.getOnlinePlayers().firstOrNull()
@@ -195,7 +198,8 @@ class VelocityHook(private val plugin: Sponsys) : PluginMessageListener {
                     val uuid = runCatching { UUID.fromString(uuidStr) }.getOrNull()
                     val whitelistEnabled = plugin.config.getBoolean("whitelist.enabled", true)
                     val isOp = uuid != null && Bukkit.getOfflinePlayer(uuid).isOp
-                    val whitelisted = !whitelistEnabled || isOp || plugin.db.isWhitelisted(uuid, username)
+                    val candidates = plugin.geyserHook.candidateNames(username)
+                    val whitelisted = !whitelistEnabled || isOp || plugin.db.isWhitelisted(uuid, username, candidates)
 
                     val out = ByteStreams.newDataOutput()
                     out.writeUTF("WHITELIST_STATUS")
@@ -204,6 +208,78 @@ class VelocityHook(private val plugin: Sponsys) : PluginMessageListener {
                     out.writeBoolean(whitelisted)
                     out.writeUTF(getPublicUrl())
                     player.sendPluginMessage(plugin, CHANNEL, out.toByteArray())
+                }
+
+                "WEB_SYNC_WHITELIST_ADD" -> {
+                    val uuidStr = input.readUTF()
+                    val username = input.readUTF()
+                    val sponsorUuidStr = input.readUTF()
+                    val syncNative = input.readBoolean()
+                    val uuid = runCatching { UUID.fromString(uuidStr) }.getOrNull()
+                    if (uuid != null) {
+                        if (syncNative) {
+                            plugin.geyserHook.syncBukkitWhitelist(uuid, username, true)
+                        }
+                        plugin.placeholderHook.invalidateCache(uuid)
+                        if (sponsorUuidStr.isNotEmpty()) {
+                            val candidates = plugin.geyserHook.candidateNames(username)
+                            val joined = Bukkit.getPlayer(uuid)
+                                ?: Bukkit.getPlayerExact(username)
+                                ?: candidates.firstNotNullOfOrNull { Bukkit.getPlayerExact(it) }
+                            if (joined != null) {
+                                plugin.service.applyPendingReferral(joined)
+                            }
+                        }
+                    }
+                }
+
+                "WEB_SYNC_WHITELIST_REMOVE" -> {
+                    val uuidStr = input.readUTF()
+                    val username = input.readUTF()
+                    val uuid = runCatching { UUID.fromString(uuidStr) }.getOrNull()
+                    if (uuid != null) {
+                        plugin.geyserHook.syncBukkitWhitelist(uuid, username, false)
+                        plugin.placeholderHook.invalidateCache(uuid)
+                    }
+                }
+
+                "WEB_SYNC_TRUST_CHANGED" -> {
+                    val count = input.readInt().coerceIn(0, 8)
+                    repeat(count) {
+                        val u = runCatching { UUID.fromString(input.readUTF()) }.getOrNull()
+                        if (u != null) {
+                            plugin.placeholderHook.invalidateCache(u)
+                            plugin.luckPermsHook.onTrustChanged(u)
+                        }
+                    }
+                    val cmdKey = input.readUTF()
+                    val targetName = input.readUTF()
+                    if (cmdKey.isNotEmpty() && targetName.isNotEmpty()) {
+                        plugin.service.runConfiguredCommand(cmdKey, targetName)
+                    }
+                }
+
+                "WEB_SYNC_ENFORCE_PENALTY" -> {
+                    val offenderUuid = runCatching { UUID.fromString(input.readUTF()) }.getOrNull()
+                    val severityName = input.readUTF()
+                    val reason = input.readUTF()
+                    val sponsorName = input.readUTF().takeIf { it.isNotEmpty() }
+                    val sponsorUuid = runCatching { UUID.fromString(input.readUTF()) }.getOrNull()
+                    val actor = input.readUTF()
+
+                    if (offenderUuid != null) {
+                        plugin.placeholderHook.invalidateCache(offenderUuid)
+                        plugin.luckPermsHook.onTrustChanged(offenderUuid)
+                        if (sponsorUuid != null) {
+                            plugin.placeholderHook.invalidateCache(sponsorUuid)
+                            plugin.luckPermsHook.onTrustChanged(sponsorUuid)
+                        }
+                        val profile = plugin.db.getProfile(offenderUuid)
+                        val severity = PenaltySeverity.entries.firstOrNull { it.name == severityName }
+                        if (profile != null && severity != null) {
+                            plugin.service.enforcePenalty(profile, severity, reason, sponsorName, actor)
+                        }
+                    }
                 }
             }
         } catch (t: Throwable) {

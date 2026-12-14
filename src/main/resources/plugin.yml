@@ -5,7 +5,7 @@ version: '${version}'
 main: me.gergerapex1.sponsys.Sponsys
 api-version: '26.3'
 load: POSTWORLD
-softdepend: [LibertyBans, PlaceholderAPI, LuckPerms]
+softdepend: [LibertyBans, PlaceholderAPI, LuckPerms, Geyser-Spigot, floodgate]
 
 # Javalin/Jetty is shaded into the jar by the Gradle Shadow plugin (see build.gradle.kts),
 # so no `libraries:` entry is needed. Shading avoids a second Kotlin stdlib being loaded

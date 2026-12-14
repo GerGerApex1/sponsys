@@ -1,20 +1,31 @@
 package me.gergerapex1.sponsys.velocity
 
+import me.gergerapex1.sponsys.service.PenaltySeverity
+import me.gergerapex1.sponsys.web.WebHostTarget
 import org.slf4j.Logger
 import org.yaml.snakeyaml.Yaml
 import java.io.InputStream
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
+import java.security.SecureRandom
+import java.util.Base64
 
 /**
  * Configuration loader for Sponsys when running on Velocity.
- * Reads the `velocity:` section (and fallback values from `web:` / `settings:`) from `plugins/sponsys/config.yml`.
+ * Reads `velocity:`, `web:`, `whitelist:`, `settings:`, `libertybans:`, and `geyser:` from `plugins/sponsys/config.yml`.
  */
 class VelocityConfig(
     private val dataDirectory: Path,
     private val logger: Logger
 ) {
+    data class PenaltySetting(
+        val sponseePenalty: Int,
+        val sponsorCollateral: Int,
+        val banDurationMinutes: Long,
+        val command: String
+    )
+
     var enabled: Boolean = true
         private set
     var mainServer: String = "main"
@@ -33,6 +44,10 @@ class VelocityConfig(
         private set
     var apiToken: String = ""
         private set
+    var requireApiToken: Boolean = true
+        private set
+    var allowedIps: List<String> = emptyList()
+        private set
     var checkIntervalSeconds: Long = 3L
         private set
     var reminderIntervalSeconds: Long = 15L
@@ -40,7 +55,58 @@ class VelocityConfig(
     var publicUrl: String = ""
         private set
 
-    // Database fallback settings (for check-mode: DATABASE or AUTO)
+    // Web Server settings (used when web.host-on is VELOCITY or BOTH)
+    var webEnabled: Boolean = true
+        private set
+    var webHostOn: String = "PAPER"
+        private set
+    var webHost: String = "0.0.0.0"
+        private set
+    var webPort: Int = 8080
+        private set
+    var webPublicUrl: String = "http://localhost:8080"
+        private set
+    var webServerName: String = "My Minecraft Server"
+        private set
+    var webServerAddress: String = ""
+        private set
+    var webAdminToken: String = ""
+        private set
+    var referralExpiryDays: Int = 7
+        private set
+    var mojangLookup: Boolean = true
+        private set
+    var trustProxyHeaders: Boolean = false
+        private set
+    var exportIndexHtml: Boolean = false
+        private set
+
+    val shouldRunWebServerOnVelocity: Boolean
+        get() = webEnabled && WebHostTarget.parse(webHostOn).let {
+            it == WebHostTarget.VELOCITY || it == WebHostTarget.BOTH
+        }
+
+    // Whitelist & Trust settings
+    var whitelistEnabled: Boolean = true
+        private set
+    var requireReferral: Boolean = false
+        private set
+    var memberThreshold: Int = 20
+        private set
+    var sponsorThreshold: Int = 50
+        private set
+    var graduationMinutes: Int = 1200
+        private set
+    var penalties: Map<PenaltySeverity, PenaltySetting> = emptyMap()
+        private set
+    var libertyBansEnabled: Boolean = true
+        private set
+    var libertyBansEnforce: Boolean = true
+        private set
+    var libertyBansProxyCommands: Map<PenaltySeverity, String> = emptyMap()
+        private set
+
+    // Database settings (for Velocity web server, check-mode: DATABASE, or fallback)
     var sqliteFile: String = "../main/plugins/sponsys/trustData.db"
         private set
     var dbUrl: String = ""
@@ -48,6 +114,24 @@ class VelocityConfig(
     var dbUsername: String = ""
         private set
     var dbPassword: String = ""
+        private set
+
+    // GeyserMC / Floodgate settings
+    var geyserEnabled: Boolean = true
+        private set
+    var geyserUsernamePrefix: String = "."
+        private set
+    var geyserReplaceSpaces: Boolean = true
+        private set
+    var geyserLimboForm: Boolean = true
+        private set
+    var geyserXboxLookup: Boolean = true
+        private set
+    var geyserResolveGlobalLinks: Boolean = true
+        private set
+    var geyserBedrockAddress: String = ""
+        private set
+    var geyserBedrockPort: Int = 19132
         private set
 
     // Messages
@@ -111,11 +195,70 @@ class VelocityConfig(
 
             val vel = root.map("velocity")
             val web = root.map("web")
+            val whitelist = root.map("whitelist")
             val settings = root.map("settings")
             val settingsDb = settings.map("database")
+            val settingsPenalties = settings.map("penalties")
             val velDb = vel.map("database")
             val messages = vel.map("messages")
+            val geyser = root.map("geyser")
+            val libertyBans = root.map("libertybans")
+            val lbProxyCommands = libertyBans.map("proxy-mode").map("commands")
 
+            // Web settings
+            webEnabled = web.bool("enabled", true)
+            webHostOn = web.string("host-on", "PAPER").trim().uppercase().ifBlank { "PAPER" }
+            webHost = web.string("host", "0.0.0.0").trim().ifBlank { "0.0.0.0" }
+            webPort = web.int("port", 8080)
+            webPublicUrl = web.string("public-url", "http://localhost:$webPort").trim()
+            webServerName = web.string("server-name", "Minecraft Server")
+            webServerAddress = web.string("server-address", "")
+            var rawAdminToken = web.string("admin-token", "").trim()
+            referralExpiryDays = web.int("referral-expiry-days", 7).coerceAtLeast(1)
+            mojangLookup = web.bool("mojang-lookup", true)
+            trustProxyHeaders = web.bool("trust-proxy-headers", false)
+            exportIndexHtml = web.bool("export-index-html", false)
+
+            // Whitelist & Trust settings
+            whitelistEnabled = whitelist.bool("enabled", true)
+            requireReferral = whitelist.bool("require-referral", false)
+            memberThreshold = settings.int("member-threshold", 20)
+            sponsorThreshold = settings.int("sponsor-threshold", 50)
+            graduationMinutes = settings.int("graduation-playtime-minutes", 1200)
+
+            val warnMap = settingsPenalties.map("WARN")
+            val tempBanMap = settingsPenalties.map("TEMPBAN")
+            val permBanMap = settingsPenalties.map("PERMBAN")
+            penalties = mapOf(
+                PenaltySeverity.WARN to PenaltySetting(
+                    sponseePenalty = warnMap.int("sponsee-penalty", 10),
+                    sponsorCollateral = warnMap.int("sponsor-collateral", 5),
+                    banDurationMinutes = 0L,
+                    command = warnMap.string("command", "").trim()
+                ),
+                PenaltySeverity.TEMPBAN to PenaltySetting(
+                    sponseePenalty = tempBanMap.int("sponsee-penalty", 30),
+                    sponsorCollateral = tempBanMap.int("sponsor-collateral", 25),
+                    banDurationMinutes = tempBanMap.long("ban-duration-minutes", 4320L).coerceAtLeast(1L),
+                    command = tempBanMap.string("command", "").trim()
+                ),
+                PenaltySeverity.PERMBAN to PenaltySetting(
+                    sponseePenalty = permBanMap.int("sponsee-penalty", 100),
+                    sponsorCollateral = permBanMap.int("sponsor-collateral", 50),
+                    banDurationMinutes = 0L,
+                    command = permBanMap.string("command", "").trim()
+                )
+            )
+
+            libertyBansEnabled = libertyBans.bool("enabled", true)
+            libertyBansEnforce = libertyBans.bool("enforce-via-libertybans", true)
+            libertyBansProxyCommands = mapOf(
+                PenaltySeverity.WARN to lbProxyCommands.string("WARN", "warn %player% %reason%").trim(),
+                PenaltySeverity.TEMPBAN to lbProxyCommands.string("TEMPBAN", "tempban %player% %duration_minutes%m %reason%").trim(),
+                PenaltySeverity.PERMBAN to lbProxyCommands.string("PERMBAN", "ban %player% %reason%").trim()
+            )
+
+            // Velocity settings
             enabled = vel.bool("enabled", true)
             mainServer = vel.string("main-server", "main").ifBlank { "main" }
             limboServer = vel.string("limbo-server", "limbo").ifBlank { "limbo" }
@@ -124,24 +267,33 @@ class VelocityConfig(
             autoForwardFromLimbo = vel.bool("auto-forward-from-limbo", true)
             checkMode = vel.string("check-mode", "API").uppercase().ifBlank { "API" }
 
-            val webPort = web.int("port", 8080)
             apiUrl = vel.string("api-url", "http://127.0.0.1:$webPort").trim().trimEnd('/')
-            val rawVelToken = vel.string("api-token", "").trim()
-            val rawAdminToken = web.string("admin-token", "").trim()
+            var rawVelToken = vel.string("api-token", "").trim()
+            requireApiToken = vel.bool("require-api-token", true)
+            allowedIps = vel.stringList("allowed-ips").map { it.trim() }.filter { it.isNotEmpty() }
+
+            // When Velocity hosts the web server, auto-generate strong tokens if still left as CHANGE_ME / blank
+            if (shouldRunWebServerOnVelocity) {
+                val updatedTokens = ensureTokensInFile(configFile, rawAdminToken, rawVelToken)
+                rawAdminToken = updatedTokens.first
+                rawVelToken = updatedTokens.second
+                exportWebAssetsIfConfigured()
+            }
+
+            webAdminToken = if (rawAdminToken.isNotEmpty() && rawAdminToken != "CHANGE_ME") rawAdminToken else ""
             apiToken = when {
                 rawVelToken.isNotEmpty() && rawVelToken != "CHANGE_ME" -> rawVelToken
-                rawAdminToken.isNotEmpty() && rawAdminToken != "CHANGE_ME" -> rawAdminToken
+                webAdminToken.isNotEmpty() -> webAdminToken
                 else -> ""
             }
             checkIntervalSeconds = vel.long("check-interval-seconds", 3L).coerceAtLeast(1L)
             reminderIntervalSeconds = vel.long("reminder-interval-seconds", 15L).coerceAtLeast(0L)
 
             val configuredVelUrl = vel.string("public-url", "").trim()
-            val configuredWebUrl = web.string("public-url", "http://localhost:$webPort").trim()
-            publicUrl = configuredVelUrl.ifBlank { configuredWebUrl }
+            publicUrl = configuredVelUrl.ifBlank { webPublicUrl }
 
             sqliteFile = velDb.string("sqlite-file", "../main/plugins/sponsys/trustData.db")
-            dbUrl = velDb.string("url", "").ifBlank { settingsDb.string("url", "") }
+            dbUrl = velDb.string("url", "").trim().ifBlank { settingsDb.string("url", "").trim() }
             dbUsername = velDb.string("username", "").ifBlank { settingsDb.string("username", "") }
             dbPassword = velDb.string("password", "").ifBlank { settingsDb.string("password", "") }
 
@@ -155,9 +307,74 @@ class VelocityConfig(
             whitelistedSubtitle = messages.string("whitelisted-subtitle", whitelistedSubtitle)
             blockedServerSwitchMessage = messages.string("blocked-server-switch", blockedServerSwitchMessage)
             removedToLimboMessage = messages.string("removed-to-limbo", removedToLimboMessage)
+
+            geyserEnabled = geyser.bool("enabled", true)
+            geyserUsernamePrefix = geyser.string("username-prefix", ".")
+            geyserReplaceSpaces = geyser.bool("replace-spaces", true)
+            geyserLimboForm = geyser.bool("limbo-form", true)
+            geyserXboxLookup = geyser.bool("xbox-lookup", true)
+            geyserResolveGlobalLinks = geyser.bool("resolve-global-links", true)
+            geyserBedrockAddress = geyser.string("bedrock-address", "").trim().ifBlank { webServerAddress.trim() }
+            geyserBedrockPort = geyser.int("bedrock-port", 19132)
         } catch (t: Throwable) {
             logger.error("Failed to load Sponsys Velocity config.yml: ${t.message}", t)
         }
+    }
+
+    private fun ensureTokensInFile(
+        configFile: Path,
+        currentAdminToken: String,
+        currentVelToken: String
+    ): Pair<String, String> {
+        var adminTok = currentAdminToken
+        var velTok = currentVelToken
+        var text = runCatching { Files.readString(configFile, StandardCharsets.UTF_8) }.getOrNull() ?: return adminTok to velTok
+        var changed = false
+
+        if (adminTok.isBlank() || adminTok == "CHANGE_ME") {
+            val generated = generateToken()
+            val regex = Regex("""(?m)^(\s*admin-token\s*:\s*)(?:"CHANGE_ME"|'CHANGE_ME'|CHANGE_ME|""|'')(\s*(?:#.*)?)$""")
+            if (regex.containsMatchIn(text)) {
+                text = regex.replaceFirst(text, "$1\"$generated\"$2")
+                adminTok = generated
+                changed = true
+                logger.warn("Generated a new web admin token in Velocity config.yml (web.admin-token). Keep it secret!")
+            }
+        }
+
+        if (velTok.isBlank() || velTok == "CHANGE_ME") {
+            val generated = generateToken()
+            val regex = Regex("""(?m)^(\s*api-token\s*:\s*)(?:"CHANGE_ME"|'CHANGE_ME'|CHANGE_ME|""|'')(\s*(?:#.*)?)$""")
+            if (regex.containsMatchIn(text)) {
+                text = regex.replaceFirst(text, "$1\"$generated\"$2")
+                velTok = generated
+                changed = true
+                logger.warn("Generated a new Velocity API token in Velocity config.yml (velocity.api-token).")
+            }
+        }
+
+        if (changed) {
+            runCatching { Files.writeString(configFile, text, StandardCharsets.UTF_8) }
+                .onFailure { logger.warn("Could not persist generated tokens to Velocity config.yml: ${it.message}") }
+        }
+        return adminTok to velTok
+    }
+
+    private fun exportWebAssetsIfConfigured() {
+        if (!exportIndexHtml) return
+        val target = dataDirectory.resolve("web").resolve("index.html")
+        if (Files.exists(target)) return
+        runCatching {
+            Files.createDirectories(target.parent)
+            javaClass.getResourceAsStream("/web/index.html")?.use { Files.copy(it, target) }
+        }.onFailure {
+            logger.warn("Failed to export web/index.html on Velocity: ${it.message}")
+        }
+    }
+
+    private fun generateToken(): String {
+        val bytes = ByteArray(32).also { SecureRandom().nextBytes(it) }
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
     }
 
     @Suppress("UNCHECKED_CAST")

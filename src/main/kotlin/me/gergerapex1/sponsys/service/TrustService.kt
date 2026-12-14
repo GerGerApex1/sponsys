@@ -3,6 +3,7 @@ package me.gergerapex1.sponsys.service
 import me.gergerapex1.sponsys.Sponsys
 import me.gergerapex1.sponsys.database.DatabaseManager
 import me.gergerapex1.sponsys.database.data.TrustProfile
+import me.gergerapex1.sponsys.hook.geyser.BedrockResolution
 import net.kyori.adventure.text.Component
 import net.kyori.adventure.text.format.NamedTextColor
 import net.kyori.adventure.text.minimessage.tag.resolver.Placeholder
@@ -147,7 +148,8 @@ class TrustService(private val plugin: Sponsys, private val db: DatabaseManager)
     /** Staff-initiated reassignment of a sponsee to a new sponsor. */
     fun adminChangeSponsor(sponseeUuid: UUID, newSponsorRaw: String, actor: String): ActionResult {
         val sponsee = db.getProfile(sponseeUuid) ?: return ActionResult.fail("Sponsee player not found.")
-        val newSponsor = db.findProfile(newSponsorRaw) ?: return ActionResult.fail("New sponsor '$newSponsorRaw' not found.")
+        val newSponsor = db.findProfile(newSponsorRaw, plugin.geyserHook.candidateNames(newSponsorRaw))
+            ?: return ActionResult.fail("New sponsor '$newSponsorRaw' not found.")
 
         if (newSponsor.uuid == sponsee.uuid) {
             return ActionResult.fail("A player cannot sponsor themselves.")
@@ -182,9 +184,7 @@ class TrustService(private val plugin: Sponsys, private val db: DatabaseManager)
         runConfiguredCommand("settings.commands.on-vouch", sponsee.username)
 
         db.addWhitelist(sponsee.uuid, sponsee.username, "SPONSOR:${newSponsor.username}")
-        if (config.getBoolean("whitelist.sync-bukkit-whitelist", true)) {
-            Bukkit.getOfflinePlayer(sponsee.uuid).isWhitelisted = true
-        }
+        plugin.geyserHook.syncBukkitWhitelist(sponsee.uuid, sponsee.username, true)
         plugin.velocityHook.onPlayerWhitelisted(sponsee.uuid, sponsee.username)
 
         plugin.placeholderHook.invalidateCache(sponsee.uuid)
@@ -325,7 +325,7 @@ class TrustService(private val plugin: Sponsys, private val db: DatabaseManager)
         return ActionResult.ok(summary)
     }
 
-    private fun enforcePenalty(offender: TrustProfile, severity: PenaltySeverity, reason: String, sponsorName: String?, actor: String) {
+    internal fun enforcePenalty(offender: TrustProfile, severity: PenaltySeverity, reason: String, sponsorName: String?, actor: String) {
         val section = "settings.penalties.${severity.name}"
 
         // A custom command (e.g. LiteBans / EssentialsX) replaces the built-in enforcement if configured.
@@ -361,7 +361,7 @@ class TrustService(private val plugin: Sponsys, private val db: DatabaseManager)
 
                 val banList: ProfileBanList = Bukkit.getBanList(BanList.Type.PROFILE)
                 val expires = duration?.let { java.util.Date.from(java.time.Instant.now().plus(it)) }
-                banList.addBan(Bukkit.createProfile(offender.uuid, offender.username), reason, expires, "TrustSponsor ($actor)")
+                banList.addBan(Bukkit.createProfile(offender.uuid, offender.username.take(16)), reason, expires, "TrustSponsor ($actor)")
 
                 online?.kick(
                     mm.deserialize(
@@ -389,6 +389,55 @@ class TrustService(private val plugin: Sponsys, private val db: DatabaseManager)
     // Whitelist
     // ------------------------------------------------------------------------------------------
 
+    fun addWhitelistResolved(uuid: UUID, name: String, actor: String, detail: String = "Manually added"): ActionResult {
+        val candidates = plugin.geyserHook.candidateNames(name)
+        if (db.isWhitelisted(uuid, name, candidates)) {
+            return ActionResult.fail("$name is already whitelisted.")
+        }
+
+        db.addWhitelist(uuid, name, actor)
+        plugin.placeholderHook.invalidateCache(uuid)
+        db.logAudit(actor, "WHITELIST_ADD", name, detail)
+
+        plugin.geyserHook.syncBukkitWhitelist(uuid, name, true)
+        plugin.velocityHook.onPlayerWhitelisted(uuid, name)
+
+        return ActionResult.ok("Added $name to the whitelist.")
+    }
+
+    /**
+     * Asynchronously resolves Bedrock accounts (Floodgate / Geyser Global API) when the target
+     * uses a Bedrock prefix (e.g. `.Steve`, `bedrock:Cool Gamer`), then adds them on the main thread.
+     */
+    fun addWhitelistAsync(targetNameOrUuid: String, actor: String, onResult: (ActionResult) -> Unit) {
+        val trimmed = targetNameOrUuid.trim()
+        if (!plugin.geyserHook.isBedrockInput(trimmed)) {
+            onResult(addWhitelist(trimmed, actor))
+            return
+        }
+
+        Bukkit.getScheduler().runTaskAsynchronously(plugin, Runnable {
+            val resolution = plugin.geyserHook.resolveBedrockAccount(trimmed)
+            Bukkit.getScheduler().runTask(plugin, Runnable {
+                val result = when (resolution) {
+                    is BedrockResolution.Found -> {
+                        val note = when {
+                            resolution.isLinkedJava -> "Bedrock (${resolution.gamertag}) -> Linked Java account"
+                            resolution.offlineFallback -> "Bedrock (${resolution.gamertag}, offline fallback)"
+                            else -> "Bedrock (${resolution.gamertag}, XUID=${resolution.xuid?.let(java.lang.Long::toUnsignedString)})"
+                        }
+                        addWhitelistResolved(resolution.uuid, resolution.javaUsername, actor, note)
+                    }
+                    is BedrockResolution.NotFound -> ActionResult.fail(
+                        "No Xbox / Bedrock account named '${resolution.gamertag}' was found."
+                    )
+                    is BedrockResolution.Invalid -> ActionResult.fail(resolution.reason)
+                }
+                onResult(result)
+            })
+        })
+    }
+
     fun addWhitelist(targetNameOrUuid: String, actor: String): ActionResult {
         val offlinePlayer = runCatching { UUID.fromString(targetNameOrUuid) }
             .getOrNull()
@@ -397,42 +446,36 @@ class TrustService(private val plugin: Sponsys, private val db: DatabaseManager)
 
         val name = offlinePlayer.name ?: targetNameOrUuid
         val uuid = offlinePlayer.uniqueId
-
-        if (db.isWhitelisted(uuid, name)) {
-            return ActionResult.fail("$name is already whitelisted.")
-        }
-
-        db.addWhitelist(uuid, name, actor)
-        plugin.placeholderHook.invalidateCache(uuid)
-        db.logAudit(actor, "WHITELIST_ADD", name, "Manually added")
-
-        if (config.getBoolean("whitelist.sync-bukkit-whitelist", true)) {
-            offlinePlayer.isWhitelisted = true
-        }
-        plugin.velocityHook.onPlayerWhitelisted(uuid, name)
-
-        return ActionResult.ok("Added $name to the whitelist.")
+        return addWhitelistResolved(uuid, name, actor)
     }
 
     fun removeWhitelist(targetNameOrUuid: String, actor: String): ActionResult {
-        val offlinePlayer = runCatching { UUID.fromString(targetNameOrUuid) }
-            .getOrNull()
-            ?.let { Bukkit.getOfflinePlayer(it) }
-            ?: Bukkit.getOfflinePlayer(targetNameOrUuid)
+        val trimmed = targetNameOrUuid.trim()
+        val candidates = plugin.geyserHook.candidateNames(trimmed)
+        val knownProfile = db.findProfile(trimmed, candidates)
+        val parsedUuid = runCatching { UUID.fromString(trimmed) }.getOrNull()
 
-        val name = offlinePlayer.name ?: targetNameOrUuid
-        val uuid = offlinePlayer.uniqueId
+        val online = knownProfile?.let { Bukkit.getPlayer(it.uuid) }
+            ?: parsedUuid?.let { Bukkit.getPlayer(it) }
+            ?: Bukkit.getPlayerExact(trimmed)
+            ?: candidates.firstNotNullOfOrNull { Bukkit.getPlayerExact(it) }
 
-        val removedByTarget = db.removeWhitelist(targetNameOrUuid, actor)
-        val removedByName = if (!name.equals(targetNameOrUuid, ignoreCase = true)) db.removeWhitelist(name, actor) else false
-        val removedByUuid = db.removeWhitelist(uuid.toString(), actor)
+        val offlinePlayer = online
+            ?: knownProfile?.let { Bukkit.getOfflinePlayer(it.uuid) }
+            ?: parsedUuid?.let { Bukkit.getOfflinePlayer(it) }
+            ?: Bukkit.getOfflinePlayer(trimmed)
+
+        val name = online?.name ?: knownProfile?.username ?: offlinePlayer.name ?: trimmed
+        val uuid = online?.uniqueId ?: knownProfile?.uuid ?: offlinePlayer.uniqueId
+        val allCandidates = (candidates + plugin.geyserHook.candidateNames(name)).distinct()
+
+        val removedByTarget = db.removeWhitelist(trimmed, actor, allCandidates)
+        val removedByName = if (!name.equals(trimmed, ignoreCase = true)) db.removeWhitelist(name, actor, allCandidates) else false
+        val removedByUuid = db.removeWhitelist(uuid.toString(), actor, allCandidates)
         val removed = removedByTarget || removedByName || removedByUuid
         plugin.placeholderHook.invalidateCache(uuid)
-        if (config.getBoolean("whitelist.sync-bukkit-whitelist", true)) {
-            offlinePlayer.isWhitelisted = false
-        }
+        plugin.geyserHook.syncBukkitWhitelist(uuid, name, false)
 
-        val online = Bukkit.getPlayer(uuid) ?: Bukkit.getPlayerExact(name)
         val handledByVelocity = plugin.velocityHook.onPlayerUnwhitelisted(uuid, name)
         if (!handledByVelocity) {
             online?.kick(mm.deserialize("<red>You have been removed from the whitelist.</red>"))
@@ -451,7 +494,8 @@ class TrustService(private val plugin: Sponsys, private val db: DatabaseManager)
 
     /** Called on join: if the player registered on the website with a referral code, vouch automatically. */
     fun applyPendingReferral(player: Player) {
-        val referral = db.findPendingReferral(player.uniqueId, player.name) ?: return
+        val candidates = plugin.geyserHook.candidateNames(player.name)
+        val referral = db.findPendingReferral(player.uniqueId, player.name, candidates) ?: return
 
         val existing = db.getSponsorshipBySponsee(player.uniqueId)
         val profile = db.getProfile(player.uniqueId)
@@ -526,7 +570,7 @@ class TrustService(private val plugin: Sponsys, private val db: DatabaseManager)
         return ActionResult.ok("Cancelled referral #$id for ${referral.minecraftUsername}. The sponsor's reserved slot is free again.")
     }
 
-    private fun runConfiguredCommand(path: String, playerName: String) {
+    internal fun runConfiguredCommand(path: String, playerName: String) {
         val rawCmd = config.getString(path).orEmpty()
         if (rawCmd.isNotEmpty()) {
             val player = Bukkit.getPlayerExact(playerName)

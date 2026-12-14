@@ -51,6 +51,9 @@ class SponsysExpansion(private val plugin: Sponsys) : PlaceholderExpansion() {
             "sponsor_threshold" -> return plugin.service.sponsorThreshold.toString()
             "graduation_threshold", "graduation_required_minutes" -> return plugin.service.graduationMinutes.toString()
             "luckperms_hooked", "is_luckperms_hooked" -> return plugin.luckPermsHook.isHooked.toString()
+            "geyser_hooked", "is_geyser_hooked" -> return plugin.geyserHook.isGeyserHooked.toString()
+            "floodgate_hooked", "is_floodgate_hooked" -> return plugin.geyserHook.isFloodgateHooked.toString()
+            "bedrock_prefix" -> return plugin.geyserHook.usernamePrefix
         }
 
         if (player == null) return null
@@ -74,10 +77,20 @@ class SponsysExpansion(private val plugin: Sponsys) : PlaceholderExpansion() {
 
         val profile = cached.profile
 
-        // Whitelist check
-        if (lower == "is_whitelisted") {
-            val name = player.name ?: profile?.username.orEmpty()
-            return plugin.db.isWhitelisted(uuid, name).toString()
+        // Whitelist & platform checks (work even before a trust profile is created)
+        when (lower) {
+            "is_whitelisted" -> {
+                val name = player.name ?: profile?.username.orEmpty()
+                val candidates = plugin.geyserHook.candidateNames(name)
+                return plugin.db.isWhitelisted(uuid, name, candidates).toString()
+            }
+            "is_bedrock", "bedrock" -> return plugin.geyserHook.isBedrockPlayer(uuid).toString()
+            "platform" -> return if (plugin.geyserHook.isBedrockPlayer(uuid)) "BEDROCK" else "JAVA"
+            "bedrock_gamertag", "gamertag" -> {
+                val name = player.name ?: profile?.username.orEmpty()
+                return plugin.geyserHook.getBedrockGamertag(uuid, name)
+            }
+            "bedrock_xuid", "xuid" -> return plugin.geyserHook.getXuid(uuid).orEmpty()
         }
 
         // If no profile exists for this player yet, return sensible defaults

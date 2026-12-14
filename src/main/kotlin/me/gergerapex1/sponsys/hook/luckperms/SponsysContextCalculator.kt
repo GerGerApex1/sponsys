@@ -10,6 +10,8 @@ import org.bukkit.entity.Player
 class SponsysContextCalculator(private val plugin: Sponsys) : ContextCalculator<Player> {
 
     override fun calculate(target: Player, consumer: ContextConsumer) {
+        consumer.accept("sponsys:platform", if (plugin.geyserHook.isBedrockPlayer(target)) "bedrock" else "java")
+
         val profile = plugin.db.getProfile(target.uniqueId) ?: return
         val tier = plugin.service.tierOf(profile.trustScore).lowercase()
         consumer.accept("sponsys:tier", tier)
@@ -27,6 +29,8 @@ class SponsysContextCalculator(private val plugin: Sponsys) : ContextCalculator<
 
     override fun estimatePotentialContexts(): ContextSet {
         return ImmutableContextSet.builder()
+            .add("sponsys:platform", "java")
+            .add("sponsys:platform", "bedrock")
             .add("sponsys:tier", "unverified")
             .add("sponsys:tier", "member")
             .add("sponsys:tier", "sponsor")

@@ -2,6 +2,7 @@ package me.gergerapex1.sponsys.commands
 
 import me.gergerapex1.sponsys.Sponsys
 import me.gergerapex1.sponsys.database.DatabaseManager
+import me.gergerapex1.sponsys.database.data.TrustProfile
 import me.gergerapex1.sponsys.gui.TrustGui
 import me.gergerapex1.sponsys.service.PenaltySeverity
 import me.gergerapex1.sponsys.service.TrustService
@@ -69,7 +70,8 @@ class TrustCommand(
             return
         }
 
-        val target = Bukkit.getPlayerExact(args[1]) ?: run {
+        val targetQuery = args.drop(1).joinToString(" ")
+        val target = resolveOnlinePlayer(targetQuery) ?: run {
             sponsor.sendMessage(plugin.mm.deserialize("<red>Player must be online to be sponsored."))
             return
         }
@@ -86,7 +88,8 @@ class TrustCommand(
             return
         }
 
-        val sponsee = db.getProfileByName(args[1]) ?: run {
+        val targetQuery = args.drop(1).joinToString(" ")
+        val sponsee = resolveProfile(targetQuery) ?: run {
             sponsor.sendMessage(plugin.mm.deserialize("<red>Player not found."))
             return
         }
@@ -99,16 +102,17 @@ class TrustCommand(
             gui.openMain(sender)
             return
         }
-        val targetName = if (args.size >= 2) args[1] else sender.name
-        val profile = db.getProfileByName(targetName) ?: run {
+        val targetName = if (args.size >= 2) args.drop(1).joinToString(" ") else sender.name
+        val profile = resolveProfile(targetName) ?: run {
             sender.sendMessage(plugin.mm.deserialize("<red>Profile not found for $targetName"))
             return
         }
 
         val sponsees = db.getSponseeNames(profile.uuid)
         val sponseeText = if (sponsees.isEmpty()) "None" else sponsees.joinToString(", ")
+        val platformTag = if (plugin.geyserHook.isBedrockPlayer(profile.uuid)) " <dark_gray>[<green>Bedrock</green>]</dark_gray>" else ""
 
-        sender.sendMessage(plugin.mm.deserialize("<dark_gray>--- <gold><bold>Trust Profile: ${profile.username}</bold> <dark_gray>---"))
+        sender.sendMessage(plugin.mm.deserialize("<dark_gray>--- <gold><bold>Trust Profile: ${profile.username}</bold>$platformTag <dark_gray>---"))
         sender.sendMessage(plugin.mm.deserialize("<gray>Trust Score: <aqua>${profile.trustScore}/100 <dark_gray>(${service.tierOf(profile.trustScore)})"))
         sender.sendMessage(plugin.mm.deserialize("<gray>Sponsor Slots: <yellow>${profile.usedSlots}/${profile.maxSlots}"))
         sender.sendMessage(plugin.mm.deserialize("<gray>Clean Playtime: <green>${profile.playtimeMinutes / 60}h ${profile.playtimeMinutes % 60}m"))
@@ -116,15 +120,17 @@ class TrustCommand(
     }
 
     private fun handleTree(sender: CommandSender, args: Array<out String>) {
-        val targetName = if (args.size >= 2) args[1] else sender.name
-        val profile = db.getProfileByName(targetName) ?: run {
+        val targetName = if (args.size >= 2) args.drop(1).joinToString(" ") else sender.name
+        val profile = resolveProfile(targetName) ?: run {
             sender.sendMessage(plugin.mm.deserialize("<red>Player not found."))
             return
         }
 
         val chain = db.getTrustChainUpwards(profile.uuid)
+        val isBedrock = sender is Player && plugin.geyserHook.isBedrockPlayer(sender)
+        val arrow = if (isBedrock) "->" else "➔"
         sender.sendMessage(
-            plugin.mm.deserialize("<gold><bold>Chain of Trust:</bold> <yellow>${chain.joinToString(" <dark_gray>➔</dark_gray> <yellow>")}")
+            plugin.mm.deserialize("<gold><bold>Chain of Trust:</bold> <yellow>${chain.joinToString(" <dark_gray>$arrow</dark_gray> <yellow>")}")
         )
     }
 
@@ -138,20 +144,32 @@ class TrustCommand(
         if (reset) db.logAudit(player.name, "RESET_CODE", player.name, null)
 
         val url = plugin.config.getString("web.public-url").orEmpty()
-        player.sendMessage(
-            Component.text("[TRUST] ", NamedTextColor.GOLD)
-                .append(Component.text(if (reset) "Your NEW referral code: " else "Your referral code: ", NamedTextColor.YELLOW))
-                .append(
-                    Component.text(code, NamedTextColor.AQUA)
-                        .clickEvent(ClickEvent.copyToClipboard(code))
-                        .hoverEvent(HoverEvent.showText(Component.text("Click to copy", NamedTextColor.GRAY)))
-                )
-        )
-        if (url.isNotBlank()) {
+        val isBedrock = plugin.geyserHook.isBedrockPlayer(player)
+        if (isBedrock) {
+            val label = if (reset) "Your NEW referral code: " else "Your referral code: "
+            player.sendMessage(plugin.mm.deserialize("<gold><bold>[TRUST]</bold> <yellow>$label<aqua><bold>$code</bold></aqua>"))
+            if (url.isNotBlank()) {
+                player.sendMessage(plugin.mm.deserialize("<gray>New players can register at <aqua>$url</aqua>"))
+            }
+            if (plugin.geyserHook.canSendForms) {
+                player.sendMessage(plugin.mm.deserialize("<dark_gray>Tip: Run /sponsor to view and easily copy your code in a Bedrock menu."))
+            }
+        } else {
             player.sendMessage(
-                Component.text("New players can register at ", NamedTextColor.GRAY)
-                    .append(Component.text(url, NamedTextColor.AQUA).clickEvent(ClickEvent.openUrl(url)))
+                Component.text("[TRUST] ", NamedTextColor.GOLD)
+                    .append(Component.text(if (reset) "Your NEW referral code: " else "Your referral code: ", NamedTextColor.YELLOW))
+                    .append(
+                        Component.text(code, NamedTextColor.AQUA)
+                            .clickEvent(ClickEvent.copyToClipboard(code))
+                            .hoverEvent(HoverEvent.showText(Component.text("Click to copy", NamedTextColor.GRAY)))
+                    )
             )
+            if (url.isNotBlank()) {
+                player.sendMessage(
+                    Component.text("New players can register at ", NamedTextColor.GRAY)
+                        .append(Component.text(url, NamedTextColor.AQUA).clickEvent(ClickEvent.openUrl(url)))
+                )
+            }
         }
         if (!reset) player.sendMessage(plugin.mm.deserialize("<dark_gray>Leaked? Use /sponsor code reset to invalidate it."))
     }
@@ -162,10 +180,15 @@ class TrustCommand(
             sender.sendMessage(plugin.mm.deserialize("<red>The web dashboard URL has not been configured (web.public-url)."))
             return
         }
-        sender.sendMessage(
-            Component.text("Trust dashboard: ", NamedTextColor.GOLD)
-                .append(Component.text(url, NamedTextColor.AQUA).clickEvent(ClickEvent.openUrl(url)))
-        )
+        val isBedrock = sender is Player && plugin.geyserHook.isBedrockPlayer(sender)
+        if (isBedrock) {
+            sender.sendMessage(plugin.mm.deserialize("<gold>Trust dashboard: <aqua>$url</aqua>"))
+        } else {
+            sender.sendMessage(
+                Component.text("Trust dashboard: ", NamedTextColor.GOLD)
+                    .append(Component.text(url, NamedTextColor.AQUA).clickEvent(ClickEvent.openUrl(url)))
+            )
+        }
     }
 
     private fun handlePenalize(sender: CommandSender, args: Array<out String>) {
@@ -178,7 +201,7 @@ class TrustCommand(
             return
         }
 
-        val offender = db.getProfileByName(args[1]) ?: run {
+        val offender = resolveProfile(args[1]) ?: run {
             sender.sendMessage(plugin.mm.deserialize("<red>Player not found."))
             return
         }
@@ -199,7 +222,7 @@ class TrustCommand(
             sender.sendMessage(plugin.mm.deserialize("<red>Usage: /sponsor setscore <player> <0-100>"))
             return
         }
-        val target = db.getProfileByName(args[1]) ?: run {
+        val target = resolveProfile(args[1]) ?: run {
             sender.sendMessage(plugin.mm.deserialize("<red>Player not found."))
             return
         }
@@ -219,7 +242,7 @@ class TrustCommand(
             sender.sendMessage(plugin.mm.deserialize("<red>Usage: /sponsor graduate <player>"))
             return
         }
-        val target = db.getProfileByName(args[1]) ?: run {
+        val target = resolveProfile(args.drop(1).joinToString(" ")) ?: run {
             sender.sendMessage(plugin.mm.deserialize("<red>Player not found."))
             return
         }
@@ -239,17 +262,24 @@ class TrustCommand(
         when (args[1].lowercase()) {
             "add" -> {
                 if (args.size < 3) {
-                    sender.sendMessage(plugin.mm.deserialize("<red>Usage: /sponsor whitelist add <player>"))
+                    sender.sendMessage(plugin.mm.deserialize("<red>Usage: /sponsor whitelist add <player|.BedrockName|bedrock:Gamertag>"))
                     return
                 }
-                sender.sendMessage(service.addWhitelist(args[2], sender.name).toComponent())
+                val target = args.drop(2).joinToString(" ")
+                if (plugin.geyserHook.isBedrockInput(target)) {
+                    sender.sendMessage(plugin.mm.deserialize("<gray>Looking up Bedrock account for <aqua>$target</aqua>..."))
+                }
+                service.addWhitelistAsync(target, sender.name) { result ->
+                    sender.sendMessage(result.toComponent())
+                }
             }
             "remove" -> {
                 if (args.size < 3) {
                     sender.sendMessage(plugin.mm.deserialize("<red>Usage: /sponsor whitelist remove <player>"))
                     return
                 }
-                sender.sendMessage(service.removeWhitelist(args[2], sender.name).toComponent())
+                val target = args.drop(2).joinToString(" ")
+                sender.sendMessage(service.removeWhitelist(target, sender.name).toComponent())
             }
             "list" -> {
                 val list = db.getRecentWhitelist(50)
@@ -276,10 +306,27 @@ class TrustCommand(
                 val enabled = plugin.config.getBoolean("whitelist.enabled", true)
                 val requireRef = plugin.config.getBoolean("whitelist.require-referral", false)
                 val count = db.getWhitelistCount()
+                val webEnabled = plugin.config.getBoolean("web.enabled", true)
+                val webHostOn = plugin.config.getString("web.host-on", "PAPER")?.uppercase() ?: "PAPER"
+                val webInfo = when {
+                    !webEnabled -> "<red>DISABLED</red>"
+                    plugin.web?.isRunning == true -> "<green>RUNNING ON PAPER</green> <dark_gray>(port ${plugin.config.getInt("web.port", 8080)})</dark_gray>"
+                    else -> "<yellow>HOSTED ON $webHostOn</yellow>"
+                }
+                val geyser = plugin.geyserHook
+                val geyserInfo = when {
+                    !geyser.isEnabled -> "<red>DISABLED</red>"
+                    geyser.isFloodgateHooked && geyser.isGeyserHooked -> "<green>Geyser + Floodgate</green> <dark_gray>(prefix='${geyser.usernamePrefix}')</dark_gray>"
+                    geyser.isFloodgateHooked -> "<green>Floodgate</green> <dark_gray>(prefix='${geyser.usernamePrefix}')</dark_gray>"
+                    geyser.isGeyserHooked -> "<green>Geyser</green> <dark_gray>(prefix='${geyser.usernamePrefix}')</dark_gray>"
+                    else -> "<yellow>Proxy/API Mode</yellow> <dark_gray>(prefix='${geyser.usernamePrefix}')</dark_gray>"
+                }
                 sender.sendMessage(plugin.mm.deserialize("<gold><bold>Registration Whitelist Status:</bold>"))
                 sender.sendMessage(plugin.mm.deserialize("<gray>Enabled: " + (if (enabled) "<green>YES" else "<red>NO")))
                 sender.sendMessage(plugin.mm.deserialize("<gray>Require Referral Code: " + (if (requireRef) "<yellow>YES (Invite-Only)" else "<aqua>NO (Open Registration)")))
                 sender.sendMessage(plugin.mm.deserialize("<gray>Total Whitelisted: <aqua>$count</aqua>"))
+                sender.sendMessage(plugin.mm.deserialize("<gray>Web Server: $webInfo"))
+                sender.sendMessage(plugin.mm.deserialize("<gray>GeyserMC / Bedrock: $geyserInfo"))
             }
             else -> {
                 sender.sendMessage(plugin.mm.deserialize("<red>Unknown subcommand. Use /sponsor whitelist <add|remove|list|on|off|status>"))
@@ -296,12 +343,28 @@ class TrustCommand(
             sender.sendMessage(plugin.mm.deserialize("<red>Usage: /sponsor changesponsor <sponsee> <newSponsor>"))
             return
         }
-        val sponsee = db.findProfile(args[1]) ?: run {
+        val sponsee = resolveProfile(args[1]) ?: run {
             sender.sendMessage(plugin.mm.deserialize("<red>Sponsee player '${args[1]}' not found."))
             return
         }
         sender.sendMessage(service.adminChangeSponsor(sponsee.uuid, args[2], sender.name).toComponent())
     }
+
+    private fun resolveOnlinePlayer(raw: String): Player? {
+        Bukkit.getPlayerExact(raw)?.let { return it }
+        val candidates = plugin.geyserHook.candidateNames(raw)
+        for (candidate in candidates) {
+            Bukkit.getPlayerExact(candidate)?.let { return it }
+        }
+        val lowerCandidates = candidates.mapTo(HashSet()) { it.lowercase() }
+        return Bukkit.getOnlinePlayers().firstOrNull { online ->
+            online.name.lowercase() in lowerCandidates ||
+                    plugin.geyserHook.getBedrockGamertag(online.uniqueId, online.name).lowercase() in lowerCandidates
+        }
+    }
+
+    private fun resolveProfile(raw: String): TrustProfile? =
+        db.findProfile(raw, plugin.geyserHook.candidateNames(raw))
 
     private fun handleReload(sender: CommandSender) {
         if (!sender.hasPermission("trustsponsor.admin")) {

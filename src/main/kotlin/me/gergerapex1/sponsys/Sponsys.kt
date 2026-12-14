@@ -1,14 +1,18 @@
 package me.gergerapex1.sponsys
 
 import me.gergerapex1.sponsys.commands.TrustCommand
+import me.gergerapex1.sponsys.database.DatabaseConfig
 import me.gergerapex1.sponsys.database.DatabaseManager
 import me.gergerapex1.sponsys.gui.TrustGui
 import me.gergerapex1.sponsys.hook.LibertyBansHook
+import me.gergerapex1.sponsys.hook.geyser.GeyserHook
 import me.gergerapex1.sponsys.hook.luckperms.LuckPermsHook
 import me.gergerapex1.sponsys.hook.placeholder.PlaceholderApiHook
 import me.gergerapex1.sponsys.hook.velocity.VelocityHook
 import me.gergerapex1.sponsys.listeners.TrustListener
 import me.gergerapex1.sponsys.service.TrustService
+import me.gergerapex1.sponsys.web.PaperWebHost
+import me.gergerapex1.sponsys.web.WebHostTarget
 import me.gergerapex1.sponsys.web.WebServerManager
 import net.kyori.adventure.text.minimessage.MiniMessage
 import org.bukkit.Bukkit
@@ -34,6 +38,8 @@ class Sponsys : JavaPlugin() {
         private set
     lateinit var velocityHook: VelocityHook
         private set
+    lateinit var geyserHook: GeyserHook
+        private set
     var web: WebServerManager? = null
         private set
     val mm: MiniMessage = MiniMessage.miniMessage()
@@ -46,7 +52,8 @@ class Sponsys : JavaPlugin() {
         ensureAdminToken()
         exportWebAssets()
 
-        db = DatabaseManager(this).apply { initialize() }
+        db = DatabaseManager(buildDatabaseConfig()).apply { initialize() }
+        geyserHook = GeyserHook(this).apply { initialize() }
         service = TrustService(this, db)
         gui = TrustGui(this, db, service)
 
@@ -108,7 +115,7 @@ class Sponsys : JavaPlugin() {
             if (expired > 0) logger.info("Expired $expired unredeemed web referral(s).")
         }, 200L, 12_000L)
 
-        web = WebServerManager(this, db, service).also { it.start() }
+        web = WebServerManager(PaperWebHost(this, db, service)).also { it.start() }
 
         logger.info("TrustSponsor System (Kotlin) enabled successfully.")
     }
@@ -125,6 +132,9 @@ class Sponsys : JavaPlugin() {
         }
         if (::velocityHook.isInitialized) {
             velocityHook.shutdown()
+        }
+        if (::geyserHook.isInitialized) {
+            geyserHook.shutdown()
         }
         server.messenger.unregisterOutgoingPluginChannel(this, "BungeeCord")
         web?.stop()
@@ -154,12 +164,30 @@ class Sponsys : JavaPlugin() {
             velocityHook.shutdown()
         }
         velocityHook = VelocityHook(this).apply { initialize() }
+        if (::geyserHook.isInitialized) {
+            geyserHook.shutdown()
+        }
+        geyserHook = GeyserHook(this).apply { initialize() }
         web?.stop()
-        web = WebServerManager(this, db, service).also { it.start() }
+        web = WebServerManager(PaperWebHost(this, db, service)).also { it.start() }
     }
+
+    private fun buildDatabaseConfig(): DatabaseConfig = DatabaseConfig(
+        dataFolder = dataFolder,
+        sqliteFileOverride = null,
+        mysqlUrl = config.getString("settings.database.url").orEmpty().trim(),
+        mysqlUsername = config.getString("settings.database.username").orEmpty(),
+        mysqlPassword = config.getString("settings.database.password").orEmpty(),
+        logInfo = { logger.info(it) },
+        logError = { logger.severe(it) }
+    )
 
     /** Generates strong random tokens on first run instead of shipping a guessable default. */
     private fun ensureAdminToken() {
+        val hostTarget = WebHostTarget.parse(config.getString("web.host-on", "PAPER"))
+        if (hostTarget == WebHostTarget.VELOCITY) {
+            return
+        }
         var changed = false
         val token = config.getString("web.admin-token").orEmpty()
         if (token.isBlank() || token == WebServerManager.DEFAULT_TOKEN_PLACEHOLDER) {

@@ -1,6 +1,5 @@
 package me.gergerapex1.sponsys.database
 
-import me.gergerapex1.sponsys.Sponsys
 import me.gergerapex1.sponsys.database.data.AuditLog
 import me.gergerapex1.sponsys.database.data.PendingReferral
 import me.gergerapex1.sponsys.database.data.PlayerOverview
@@ -18,25 +17,53 @@ import java.util.UUID
  * All access goes through a single JDBC connection guarded by @Synchronized, so it is safe to call
  * from the main thread, the async playtime timer and the web server worker threads alike.
  */
-class DatabaseManager(private val plugin: Sponsys) {
+class DatabaseManager(private val dbConfig: DatabaseConfig) {
+
     private var connection: Connection? = null
+    private var isMysql: Boolean = false
+    private var initialized: Boolean = false
     private val random = SecureRandom()
 
+    val isConnected: Boolean
+        @Synchronized get() = connection?.let { runCatching { !it.isClosed }.getOrDefault(false) } == true
+
+    private fun sqlMax(a: String, b: String): String = if (isMysql) "GREATEST($a, $b)" else "MAX($a, $b)"
+    private fun sqlMin(a: String, b: String): String = if (isMysql) "LEAST($a, $b)" else "MIN($a, $b)"
+
+    private fun conn(): Connection? {
+        val current = connection
+        if (current != null) {
+            val alive = runCatching { !current.isClosed && (!isMysql || current.isValid(2)) }.getOrDefault(false)
+            if (alive) return current
+        }
+        if (initialized) {
+            val mode = if (isMysql) DatabaseMethod.MYSQL else DatabaseMethod.SQLITE
+            connection = DatabaseConnector(dbConfig).connect(mode)
+        }
+        return connection
+    }
+
+    @Synchronized
     fun initialize() {
-        val dbUrl = plugin.config.getString("settings.database.url").orEmpty().trim()
+        val dbUrl = dbConfig.mysqlUrl.trim()
         val mode = if (dbUrl.isNotBlank()) DatabaseMethod.MYSQL else DatabaseMethod.SQLITE
-        connection = DatabaseConnector(plugin).connect(mode)
+        isMysql = (mode == DatabaseMethod.MYSQL)
+        connection = DatabaseConnector(dbConfig).connect(mode)
         if (connection == null) {
-            plugin.logger.severe("Database connection could not be established! The plugin will not function correctly.")
+            dbConfig.logError("Database connection could not be established! The plugin will not function correctly.")
             return
         }
+        initialized = true
+
+        val autoIncPk = if (isMysql) "INT AUTO_INCREMENT PRIMARY KEY" else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        val insertIgnore = if (isMysql) "INSERT IGNORE INTO" else "INSERT OR IGNORE INTO"
 
         connection?.createStatement()?.use { stmt ->
             stmt.execute(
                 """
                     CREATE TABLE IF NOT EXISTS player_trust (
                         uuid VARCHAR(36) PRIMARY KEY,
-                        username VARCHAR(16) NOT NULL,
+                        username VARCHAR(32) NOT NULL,
                         trust_score INT DEFAULT 10,
                         used_slots INT DEFAULT 0,
                         playtime_minutes INT DEFAULT 0
@@ -46,7 +73,7 @@ class DatabaseManager(private val plugin: Sponsys) {
             stmt.execute(
                 """
                     CREATE TABLE IF NOT EXISTS sponsorships (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        id $autoIncPk,
                         sponsor_uuid VARCHAR(36) NOT NULL,
                         sponsee_uuid VARCHAR(36) NOT NULL UNIQUE,
                         status VARCHAR(16) DEFAULT 'ACTIVE',
@@ -66,8 +93,8 @@ class DatabaseManager(private val plugin: Sponsys) {
             stmt.execute(
                 """
                     CREATE TABLE IF NOT EXISTS pending_referrals (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        minecraft_username VARCHAR(16) NOT NULL,
+                        id $autoIncPk,
+                        minecraft_username VARCHAR(32) NOT NULL,
                         minecraft_uuid VARCHAR(36),
                         sponsor_uuid VARCHAR(36) NOT NULL,
                         referral_code VARCHAR(16) NOT NULL,
@@ -75,14 +102,14 @@ class DatabaseManager(private val plugin: Sponsys) {
                         registration_ip VARCHAR(64),
                         status VARCHAR(16) DEFAULT 'PENDING',
                         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                        resolved_at TIMESTAMP
+                        resolved_at TIMESTAMP NULL
                     );
                     """.trimIndent()
             )
             stmt.execute(
                 """
                     CREATE TABLE IF NOT EXISTS audit_logs (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        id $autoIncPk,
                         actor VARCHAR(64) NOT NULL,
                         action VARCHAR(32) NOT NULL,
                         target VARCHAR(64),
@@ -95,25 +122,39 @@ class DatabaseManager(private val plugin: Sponsys) {
                 """
                     CREATE TABLE IF NOT EXISTS whitelist (
                         uuid VARCHAR(36) PRIMARY KEY,
-                        username VARCHAR(16) NOT NULL,
+                        username VARCHAR(32) NOT NULL,
                         added_by VARCHAR(64) DEFAULT 'WEB',
                         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                     );
                     """.trimIndent()
             )
-            stmt.execute("CREATE INDEX IF NOT EXISTS idx_whitelist_username ON whitelist(username COLLATE NOCASE);")
+            if (isMysql) {
+                for (idxSql in listOf(
+                    "CREATE INDEX idx_whitelist_username ON whitelist(username);",
+                    "CREATE INDEX idx_sponsorships_sponsor ON sponsorships(sponsor_uuid);",
+                    "CREATE INDEX idx_pending_name ON pending_referrals(minecraft_username);",
+                    "CREATE INDEX idx_pending_sponsor ON pending_referrals(sponsor_uuid, status);"
+                )) {
+                    try {
+                        stmt.execute(idxSql)
+                    } catch (_: SQLException) {
+                    }
+                }
+            } else {
+                stmt.execute("CREATE INDEX IF NOT EXISTS idx_whitelist_username ON whitelist(username COLLATE NOCASE);")
+                stmt.execute("CREATE INDEX IF NOT EXISTS idx_sponsorships_sponsor ON sponsorships(sponsor_uuid);")
+                stmt.execute("CREATE INDEX IF NOT EXISTS idx_pending_name ON pending_referrals(minecraft_username COLLATE NOCASE);")
+                stmt.execute("CREATE INDEX IF NOT EXISTS idx_pending_sponsor ON pending_referrals(sponsor_uuid, status);")
+            }
             // Seed whitelist once on initial migration if whitelist is empty and no whitelist actions have been logged yet
             stmt.execute(
                 """
-                INSERT OR IGNORE INTO whitelist (uuid, username, added_by)
+                $insertIgnore whitelist (uuid, username, added_by)
                 SELECT uuid, username, 'LEGACY' FROM player_trust
                 WHERE NOT EXISTS (SELECT 1 FROM whitelist)
                   AND NOT EXISTS (SELECT 1 FROM audit_logs WHERE action LIKE 'WHITELIST_%');
                 """.trimIndent()
             )
-            stmt.execute("CREATE INDEX IF NOT EXISTS idx_sponsorships_sponsor ON sponsorships(sponsor_uuid);")
-            stmt.execute("CREATE INDEX IF NOT EXISTS idx_pending_name ON pending_referrals(minecraft_username COLLATE NOCASE);")
-            stmt.execute("CREATE INDEX IF NOT EXISTS idx_pending_sponsor ON pending_referrals(sponsor_uuid, status);")
         }
     }
 
@@ -123,13 +164,21 @@ class DatabaseManager(private val plugin: Sponsys) {
 
     @Synchronized
     fun ensureProfile(uuid: UUID, username: String) {
-        val sql = """
+        val sql = if (isMysql) {
+            """
+            INSERT INTO player_trust (uuid, username, trust_score, used_slots, playtime_minutes)
+            VALUES (?, ?, 10, 0, 0)
+            ON DUPLICATE KEY UPDATE username = VALUES(username);
+            """.trimIndent()
+        } else {
+            """
             INSERT INTO player_trust (uuid, username, trust_score, used_slots, playtime_minutes)
             VALUES (?, ?, 10, 0, 0)
             ON CONFLICT(uuid) DO UPDATE SET username = excluded.username;
-        """.trimIndent()
+            """.trimIndent()
+        }
         try {
-            connection?.prepareStatement(sql)?.use { ps ->
+            conn()?.prepareStatement(sql)?.use { ps ->
                 ps.setString(1, uuid.toString())
                 ps.setString(2, username)
                 ps.executeUpdate()
@@ -143,7 +192,7 @@ class DatabaseManager(private val plugin: Sponsys) {
     fun getProfile(uuid: UUID): TrustProfile? {
         val sql = "SELECT * FROM player_trust WHERE uuid = ?"
         try {
-            connection?.prepareStatement(sql)?.use { ps ->
+            conn()?.prepareStatement(sql)?.use { ps ->
                 ps.setString(1, uuid.toString())
                 ps.executeQuery().use { rs ->
                     if (rs.next()) {
@@ -158,14 +207,18 @@ class DatabaseManager(private val plugin: Sponsys) {
     }
 
     @Synchronized
-    fun getProfileByName(name: String): TrustProfile? {
+    fun getProfileByName(name: String, altNames: Collection<String> = emptyList()): TrustProfile? {
+        val candidates = buildNameCandidates(name, altNames)
+        if (candidates.isEmpty()) return null
         val sql = "SELECT * FROM player_trust WHERE LOWER(username) = LOWER(?)"
         try {
-            connection?.prepareStatement(sql)?.use { ps ->
-                ps.setString(1, name)
-                ps.executeQuery().use { rs ->
-                    if (rs.next()) {
-                        return readProfile(rs)
+            conn()?.prepareStatement(sql)?.use { ps ->
+                for (candidate in candidates) {
+                    ps.setString(1, candidate)
+                    ps.executeQuery().use { rs ->
+                        if (rs.next()) {
+                            return readProfile(rs)
+                        }
                     }
                 }
             }
@@ -175,10 +228,10 @@ class DatabaseManager(private val plugin: Sponsys) {
         return null
     }
 
-    /** Resolves either a dashed UUID string or a username. */
-    fun findProfile(uuidOrName: String): TrustProfile? {
+    /** Resolves either a dashed UUID string or a username (including Floodgate prefix variants). */
+    fun findProfile(uuidOrName: String, altNames: Collection<String> = emptyList()): TrustProfile? {
         val asUuid = runCatching { UUID.fromString(uuidOrName) }.getOrNull()
-        return if (asUuid != null) getProfile(asUuid) else getProfileByName(uuidOrName)
+        return if (asUuid != null) getProfile(asUuid) else getProfileByName(uuidOrName, altNames)
     }
 
     /** Every player joined with their sponsor (if any) and number of sponsees. Used by the web API. */
@@ -191,10 +244,10 @@ class DatabaseManager(private val plugin: Sponsys) {
             FROM player_trust p
             LEFT JOIN sponsorships s ON s.sponsee_uuid = p.uuid
             LEFT JOIN player_trust sp ON sp.uuid = s.sponsor_uuid
-            ORDER BY p.trust_score DESC, p.username COLLATE NOCASE ASC
+            ORDER BY p.trust_score DESC, LOWER(p.username) ASC
         """.trimIndent()
         try {
-            connection?.prepareStatement(sql)?.use { ps ->
+            conn()?.prepareStatement(sql)?.use { ps ->
                 ps.executeQuery().use { rs ->
                     while (rs.next()) {
                         list.add(
@@ -222,7 +275,7 @@ class DatabaseManager(private val plugin: Sponsys) {
     @Synchronized
     fun createSponsorship(sponsorUuid: UUID, sponseeUuid: UUID): Boolean {
         if (getSponsorshipBySponsee(sponseeUuid) != null) return false
-        val conn = connection ?: return false
+        val conn = conn() ?: return false
 
         return try {
             conn.autoCommit = false
@@ -236,7 +289,7 @@ class DatabaseManager(private val plugin: Sponsys) {
                     ps2.setString(1, sponsorUuid.toString())
                     ps2.executeUpdate()
                 }
-                conn.prepareStatement("UPDATE player_trust SET trust_score = MAX(trust_score, 25) WHERE uuid = ?").use { ps3 ->
+                conn.prepareStatement("UPDATE player_trust SET trust_score = ${sqlMax("trust_score", "25")} WHERE uuid = ?").use { ps3 ->
                     ps3.setString(1, sponseeUuid.toString())
                     ps3.executeUpdate()
                 }
@@ -260,15 +313,15 @@ class DatabaseManager(private val plugin: Sponsys) {
         if (s.sponsorUuid != sponsorUuid || s.status != "ACTIVE") return false
 
         return try {
-            connection?.prepareStatement("DELETE FROM sponsorships WHERE id = ?")?.use { ps1 ->
+            conn()?.prepareStatement("DELETE FROM sponsorships WHERE id = ?")?.use { ps1 ->
                 ps1.setInt(1, s.id)
                 ps1.executeUpdate()
             }
-            connection?.prepareStatement("UPDATE player_trust SET used_slots = MAX(0, used_slots - 1) WHERE uuid = ?")?.use { ps2 ->
+            conn()?.prepareStatement("UPDATE player_trust SET used_slots = ${sqlMax("0", "used_slots - 1")} WHERE uuid = ?")?.use { ps2 ->
                 ps2.setString(1, sponsorUuid.toString())
                 ps2.executeUpdate()
             }
-            connection?.prepareStatement("UPDATE player_trust SET trust_score = 10 WHERE uuid = ?")?.use { ps3 ->
+            conn()?.prepareStatement("UPDATE player_trust SET trust_score = 10 WHERE uuid = ?")?.use { ps3 ->
                 ps3.setString(1, sponseeUuid.toString())
                 ps3.executeUpdate()
             }
@@ -290,18 +343,18 @@ class DatabaseManager(private val plugin: Sponsys) {
     fun forceRevokeSponsorship(sponseeUuid: UUID): Sponsorship? {
         val s = getSponsorshipBySponsee(sponseeUuid) ?: return null
         return try {
-            connection?.prepareStatement("DELETE FROM sponsorships WHERE id = ?")?.use { ps ->
+            conn()?.prepareStatement("DELETE FROM sponsorships WHERE id = ?")?.use { ps ->
                 ps.setInt(1, s.id)
                 ps.executeUpdate()
             }
             if (s.status == "ACTIVE" || s.status == "PENALIZED") {
-                connection?.prepareStatement("UPDATE player_trust SET used_slots = MAX(0, used_slots - 1) WHERE uuid = ?")?.use { ps ->
+                conn()?.prepareStatement("UPDATE player_trust SET used_slots = ${sqlMax("0", "used_slots - 1")} WHERE uuid = ?")?.use { ps ->
                     ps.setString(1, s.sponsorUuid.toString())
                     ps.executeUpdate()
                 }
             }
             if (s.status == "ACTIVE") {
-                connection?.prepareStatement("UPDATE player_trust SET trust_score = MIN(trust_score, 10) WHERE uuid = ?")?.use { ps ->
+                conn()?.prepareStatement("UPDATE player_trust SET trust_score = ${sqlMin("trust_score", "10")} WHERE uuid = ?")?.use { ps ->
                     ps.setString(1, sponseeUuid.toString())
                     ps.executeUpdate()
                 }
@@ -319,14 +372,14 @@ class DatabaseManager(private val plugin: Sponsys) {
      */
     @Synchronized
     fun changeSponsor(sponseeUuid: UUID, newSponsorUuid: UUID): Sponsorship? {
-        val conn = connection ?: return null
+        val conn = conn() ?: return null
         val current = getSponsorshipBySponsee(sponseeUuid)
         return try {
             conn.autoCommit = false
             try {
                 if (current != null) {
                     if (current.status == "ACTIVE" || current.status == "PENALIZED") {
-                        conn.prepareStatement("UPDATE player_trust SET used_slots = MAX(0, used_slots - 1) WHERE uuid = ?").use { ps ->
+                        conn.prepareStatement("UPDATE player_trust SET used_slots = ${sqlMax("0", "used_slots - 1")} WHERE uuid = ?").use { ps ->
                             ps.setString(1, current.sponsorUuid.toString())
                             ps.executeUpdate()
                         }
@@ -349,7 +402,7 @@ class DatabaseManager(private val plugin: Sponsys) {
                     ps.executeUpdate()
                 }
 
-                conn.prepareStatement("UPDATE player_trust SET trust_score = MAX(trust_score, 25) WHERE uuid = ?").use { ps ->
+                conn.prepareStatement("UPDATE player_trust SET trust_score = ${sqlMax("trust_score", "25")} WHERE uuid = ?").use { ps ->
                     ps.setString(1, sponseeUuid.toString())
                     ps.executeUpdate()
                 }
@@ -373,7 +426,7 @@ class DatabaseManager(private val plugin: Sponsys) {
     fun getSponsorshipBySponsee(sponseeUuid: UUID): Sponsorship? {
         val sql = "SELECT * FROM sponsorships WHERE sponsee_uuid = ?"
         try {
-            connection?.prepareStatement(sql)?.use { ps ->
+            conn()?.prepareStatement(sql)?.use { ps ->
                 ps.setString(1, sponseeUuid.toString())
                 ps.executeQuery().use { rs ->
                     if (rs.next()) {
@@ -391,7 +444,7 @@ class DatabaseManager(private val plugin: Sponsys) {
     fun getAllSponsorships(): List<Sponsorship> {
         val list = mutableListOf<Sponsorship>()
         try {
-            connection?.prepareStatement("SELECT * FROM sponsorships ORDER BY created_at ASC")?.use { ps ->
+            conn()?.prepareStatement("SELECT * FROM sponsorships ORDER BY created_at ASC")?.use { ps ->
                 ps.executeQuery().use { rs ->
                     while (rs.next()) list.add(readSponsorship(rs))
                 }
@@ -415,7 +468,7 @@ class DatabaseManager(private val plugin: Sponsys) {
             ORDER BY CASE s.status WHEN 'ACTIVE' THEN 0 WHEN 'PENALIZED' THEN 1 ELSE 2 END, s.created_at DESC
         """.trimIndent()
         try {
-            connection?.prepareStatement(sql)?.use { ps ->
+            conn()?.prepareStatement(sql)?.use { ps ->
                 ps.setString(1, sponsorUuid.toString())
                 ps.executeQuery().use { rs ->
                     while (rs.next()) {
@@ -438,7 +491,7 @@ class DatabaseManager(private val plugin: Sponsys) {
             WHERE s.sponsor_uuid = ?
         """.trimIndent()
         try {
-            connection?.prepareStatement(sql)?.use { ps ->
+            conn()?.prepareStatement(sql)?.use { ps ->
                 ps.setString(1, sponsorUuid.toString())
                 ps.executeQuery().use { rs ->
                     while (rs.next()) {
@@ -469,9 +522,10 @@ class DatabaseManager(private val plugin: Sponsys) {
 
     @Synchronized
     fun adjustTrustScore(uuid: UUID, delta: Int) {
-        val sql = "UPDATE player_trust SET trust_score = MAX(0, MIN(100, trust_score + ?)) WHERE uuid = ?"
+        val clampedExpr = sqlMax("0", sqlMin("100", "trust_score + ?"))
+        val sql = "UPDATE player_trust SET trust_score = $clampedExpr WHERE uuid = ?"
         try {
-            connection?.prepareStatement(sql)?.use { ps ->
+            conn()?.prepareStatement(sql)?.use { ps ->
                 ps.setInt(1, delta)
                 ps.setString(2, uuid.toString())
                 ps.executeUpdate()
@@ -483,9 +537,10 @@ class DatabaseManager(private val plugin: Sponsys) {
 
     @Synchronized
     fun setTrustScore(uuid: UUID, score: Int) {
-        val sql = "UPDATE player_trust SET trust_score = MAX(0, MIN(100, ?)) WHERE uuid = ?"
+        val clampedExpr = sqlMax("0", sqlMin("100", "?"))
+        val sql = "UPDATE player_trust SET trust_score = $clampedExpr WHERE uuid = ?"
         try {
-            connection?.prepareStatement(sql)?.use { ps ->
+            conn()?.prepareStatement(sql)?.use { ps ->
                 ps.setInt(1, score)
                 ps.setString(2, uuid.toString())
                 ps.executeUpdate()
@@ -498,7 +553,7 @@ class DatabaseManager(private val plugin: Sponsys) {
     @Synchronized
     fun incrementPlaytime(uuid: UUID): Int {
         try {
-            connection?.prepareStatement("UPDATE player_trust SET playtime_minutes = playtime_minutes + 1 WHERE uuid = ?")?.use { ps ->
+            conn()?.prepareStatement("UPDATE player_trust SET playtime_minutes = playtime_minutes + 1 WHERE uuid = ?")?.use { ps ->
                 ps.setString(1, uuid.toString())
                 ps.executeUpdate()
             }
@@ -526,11 +581,13 @@ class DatabaseManager(private val plugin: Sponsys) {
 
     private fun graduate(s: Sponsorship): UUID? {
         return try {
-            connection?.prepareStatement("UPDATE sponsorships SET status = 'GRADUATED' WHERE id = ?")?.use { ps1 ->
+            conn()?.prepareStatement("UPDATE sponsorships SET status = 'GRADUATED' WHERE id = ?")?.use { ps1 ->
                 ps1.setInt(1, s.id)
                 ps1.executeUpdate()
             }
-            connection?.prepareStatement("UPDATE player_trust SET used_slots = MAX(0, used_slots - 1), trust_score = MIN(100, trust_score + 10) WHERE uuid = ?")?.use { ps2 ->
+            val slotsExpr = sqlMax("0", "used_slots - 1")
+            val scoreExpr = sqlMin("100", "trust_score + 10")
+            conn()?.prepareStatement("UPDATE player_trust SET used_slots = $slotsExpr, trust_score = $scoreExpr WHERE uuid = ?")?.use { ps2 ->
                 ps2.setString(1, s.sponsorUuid.toString())
                 ps2.executeUpdate()
             }
@@ -544,7 +601,7 @@ class DatabaseManager(private val plugin: Sponsys) {
     @Synchronized
     fun markSponsorshipPenalized(id: Int) {
         try {
-            connection?.prepareStatement("UPDATE sponsorships SET status = 'PENALIZED' WHERE id = ?")?.use { ps ->
+            conn()?.prepareStatement("UPDATE sponsorships SET status = 'PENALIZED' WHERE id = ?")?.use { ps ->
                 ps.setInt(1, id)
                 ps.executeUpdate()
             }
@@ -561,7 +618,7 @@ class DatabaseManager(private val plugin: Sponsys) {
     @Synchronized
     fun getReferralCode(ownerUuid: UUID): String? {
         try {
-            connection?.prepareStatement("SELECT code FROM referral_codes WHERE owner_uuid = ?")?.use { ps ->
+            conn()?.prepareStatement("SELECT code FROM referral_codes WHERE owner_uuid = ?")?.use { ps ->
                 ps.setString(1, ownerUuid.toString())
                 ps.executeQuery().use { rs -> if (rs.next()) return rs.getString("code") }
             }
@@ -575,7 +632,7 @@ class DatabaseManager(private val plugin: Sponsys) {
     @Synchronized
     fun getOrCreateReferralCode(ownerUuid: UUID): String {
         try {
-            connection?.prepareStatement("SELECT code FROM referral_codes WHERE owner_uuid = ?")?.use { ps ->
+            conn()?.prepareStatement("SELECT code FROM referral_codes WHERE owner_uuid = ?")?.use { ps ->
                 ps.setString(1, ownerUuid.toString())
                 ps.executeQuery().use { rs -> if (rs.next()) return rs.getString("code") }
             }
@@ -589,7 +646,7 @@ class DatabaseManager(private val plugin: Sponsys) {
     @Synchronized
     fun regenerateReferralCode(ownerUuid: UUID): String {
         try {
-            connection?.prepareStatement("DELETE FROM referral_codes WHERE owner_uuid = ?")?.use { ps ->
+            conn()?.prepareStatement("DELETE FROM referral_codes WHERE owner_uuid = ?")?.use { ps ->
                 ps.setString(1, ownerUuid.toString())
                 ps.executeUpdate()
             }
@@ -602,7 +659,7 @@ class DatabaseManager(private val plugin: Sponsys) {
     @Synchronized
     fun getReferralCodeOwner(code: String): UUID? {
         try {
-            connection?.prepareStatement("SELECT owner_uuid FROM referral_codes WHERE code = ?")?.use { ps ->
+            conn()?.prepareStatement("SELECT owner_uuid FROM referral_codes WHERE code = ?")?.use { ps ->
                 ps.setString(1, normalizeCode(code))
                 ps.executeQuery().use { rs -> if (rs.next()) return UUID.fromString(rs.getString("owner_uuid")) }
             }
@@ -616,7 +673,7 @@ class DatabaseManager(private val plugin: Sponsys) {
         repeat(20) {
             val code = buildString { repeat(REFERRAL_CODE_LENGTH) { append(REFERRAL_ALPHABET[random.nextInt(REFERRAL_ALPHABET.length)]) } }
             try {
-                connection?.prepareStatement("INSERT INTO referral_codes (code, owner_uuid) VALUES (?, ?)")?.use { ps ->
+                conn()?.prepareStatement("INSERT INTO referral_codes (code, owner_uuid) VALUES (?, ?)")?.use { ps ->
                     ps.setString(1, code)
                     ps.setString(2, ownerUuid.toString())
                     ps.executeUpdate()
@@ -639,13 +696,23 @@ class DatabaseManager(private val plugin: Sponsys) {
     @Synchronized
     fun expireOldReferrals(expiryDays: Int): Int {
         return try {
-            connection?.prepareStatement(
-                "UPDATE pending_referrals SET status = 'EXPIRED', resolved_at = CURRENT_TIMESTAMP " +
-                        "WHERE status = 'PENDING' AND created_at < datetime('now', ?)"
-            )?.use { ps ->
-                ps.setString(1, "-$expiryDays days")
-                ps.executeUpdate()
-            } ?: 0
+            if (isMysql) {
+                conn()?.prepareStatement(
+                    "UPDATE pending_referrals SET status = 'EXPIRED', resolved_at = CURRENT_TIMESTAMP " +
+                            "WHERE status = 'PENDING' AND created_at < DATE_SUB(CURRENT_TIMESTAMP, INTERVAL ? DAY)"
+                )?.use { ps ->
+                    ps.setInt(1, expiryDays)
+                    ps.executeUpdate()
+                } ?: 0
+            } else {
+                conn()?.prepareStatement(
+                    "UPDATE pending_referrals SET status = 'EXPIRED', resolved_at = CURRENT_TIMESTAMP " +
+                            "WHERE status = 'PENDING' AND created_at < datetime('now', ?)"
+                )?.use { ps ->
+                    ps.setString(1, "-$expiryDays days")
+                    ps.executeUpdate()
+                } ?: 0
+            }
         } catch (e: SQLException) {
             e.printStackTrace()
             0
@@ -655,7 +722,7 @@ class DatabaseManager(private val plugin: Sponsys) {
     @Synchronized
     fun countPendingReferrals(sponsorUuid: UUID): Int {
         try {
-            connection?.prepareStatement("SELECT COUNT(*) FROM pending_referrals WHERE sponsor_uuid = ? AND status = 'PENDING'")?.use { ps ->
+            conn()?.prepareStatement("SELECT COUNT(*) FROM pending_referrals WHERE sponsor_uuid = ? AND status = 'PENDING'")?.use { ps ->
                 ps.setString(1, sponsorUuid.toString())
                 ps.executeQuery().use { rs -> if (rs.next()) return rs.getInt(1) }
             }
@@ -665,21 +732,29 @@ class DatabaseManager(private val plugin: Sponsys) {
         return 0
     }
 
-    /** Finds an open referral for a joining player, preferring an exact UUID match over a name match. */
+    /** Finds an open referral for a joining player, preferring an exact UUID match over name matches. */
     @Synchronized
-    fun findPendingReferral(uuid: UUID?, username: String): PendingReferral? {
+    fun findPendingReferral(uuid: UUID?, username: String, altNames: Collection<String> = emptyList()): PendingReferral? {
+        val candidates = buildNameCandidates(username, altNames)
+        if (uuid == null && candidates.isEmpty()) return null
+
+        val namePlaceholders = candidates.joinToString(", ") { "LOWER(?)" }
+        val nameClause = if (candidates.isNotEmpty()) "LOWER(r.minecraft_username) IN ($namePlaceholders)" else "0 = 1"
         val sql = """
             SELECT r.*, p.username AS sponsor_name FROM pending_referrals r
             LEFT JOIN player_trust p ON p.uuid = r.sponsor_uuid
-            WHERE r.status = 'PENDING' AND (r.minecraft_uuid = ? OR LOWER(r.minecraft_username) = LOWER(?))
+            WHERE r.status = 'PENDING' AND (r.minecraft_uuid = ? OR $nameClause)
             ORDER BY CASE WHEN r.minecraft_uuid = ? THEN 0 ELSE 1 END, r.created_at ASC
             LIMIT 1
         """.trimIndent()
         try {
-            connection?.prepareStatement(sql)?.use { ps ->
-                ps.setString(1, uuid?.toString())
-                ps.setString(2, username)
-                ps.setString(3, uuid?.toString())
+            conn()?.prepareStatement(sql)?.use { ps ->
+                var idx = 1
+                ps.setString(idx++, uuid?.toString())
+                for (candidate in candidates) {
+                    ps.setString(idx++, candidate)
+                }
+                ps.setString(idx, uuid?.toString())
                 ps.executeQuery().use { rs -> if (rs.next()) return readPendingReferral(rs) }
             }
         } catch (e: SQLException) {
@@ -696,11 +771,12 @@ class DatabaseManager(private val plugin: Sponsys) {
         sponsorUuid: UUID,
         code: String,
         discordTag: String?,
-        ip: String?
+        ip: String?,
+        altNames: Collection<String> = emptyList()
     ): Int? {
-        if (findPendingReferral(uuid, username) != null) return null
+        if (findPendingReferral(uuid, username, altNames) != null) return null
         return try {
-            connection?.prepareStatement(
+            conn()?.prepareStatement(
                 "INSERT INTO pending_referrals (minecraft_username, minecraft_uuid, sponsor_uuid, referral_code, discord_tag, registration_ip) VALUES (?, ?, ?, ?, ?, ?)",
                 java.sql.Statement.RETURN_GENERATED_KEYS
             )?.use { ps ->
@@ -722,7 +798,7 @@ class DatabaseManager(private val plugin: Sponsys) {
     @Synchronized
     fun resolvePendingReferral(id: Int, status: String) {
         try {
-            connection?.prepareStatement("UPDATE pending_referrals SET status = ?, resolved_at = CURRENT_TIMESTAMP WHERE id = ?")?.use { ps ->
+            conn()?.prepareStatement("UPDATE pending_referrals SET status = ?, resolved_at = CURRENT_TIMESTAMP WHERE id = ?")?.use { ps ->
                 ps.setString(1, status)
                 ps.setInt(2, id)
                 ps.executeUpdate()
@@ -735,7 +811,7 @@ class DatabaseManager(private val plugin: Sponsys) {
     @Synchronized
     fun getPendingReferralById(id: Int): PendingReferral? {
         try {
-            connection?.prepareStatement(
+            conn()?.prepareStatement(
                 "SELECT r.*, p.username AS sponsor_name FROM pending_referrals r LEFT JOIN player_trust p ON p.uuid = r.sponsor_uuid WHERE r.id = ?"
             )?.use { ps ->
                 ps.setInt(1, id)
@@ -751,7 +827,7 @@ class DatabaseManager(private val plugin: Sponsys) {
     fun getRecentReferrals(limit: Int): List<PendingReferral> {
         val list = mutableListOf<PendingReferral>()
         try {
-            connection?.prepareStatement(
+            conn()?.prepareStatement(
                 """
                 SELECT r.*, p.username AS sponsor_name FROM pending_referrals r
                 LEFT JOIN player_trust p ON p.uuid = r.sponsor_uuid
@@ -775,7 +851,7 @@ class DatabaseManager(private val plugin: Sponsys) {
     @Synchronized
     fun logAudit(actor: String, action: String, target: String?, details: String?) {
         try {
-            connection?.prepareStatement("INSERT INTO audit_logs (actor, action, target, details) VALUES (?, ?, ?, ?)")?.use { ps ->
+            conn()?.prepareStatement("INSERT INTO audit_logs (actor, action, target, details) VALUES (?, ?, ?, ?)")?.use { ps ->
                 ps.setString(1, actor.take(64))
                 ps.setString(2, action.take(32))
                 ps.setString(3, target?.take(64))
@@ -791,7 +867,7 @@ class DatabaseManager(private val plugin: Sponsys) {
     fun getRecentAuditLogs(limit: Int): List<AuditLog> {
         val list = mutableListOf<AuditLog>()
         try {
-            connection?.prepareStatement("SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?")?.use { ps ->
+            conn()?.prepareStatement("SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?")?.use { ps ->
                 ps.setInt(1, limit)
                 ps.executeQuery().use { rs ->
                     while (rs.next()) {
@@ -819,19 +895,30 @@ class DatabaseManager(private val plugin: Sponsys) {
     // ------------------------------------------------------------------------------------------
 
     @Synchronized
-    fun isWhitelisted(uuid: UUID?, username: String): Boolean {
+    fun isWhitelisted(uuid: UUID?, username: String, altNames: Collection<String> = emptyList()): Boolean {
         val uuidStr = uuid?.toString().orEmpty()
+        val candidates = buildNameCandidates(username, altNames)
+        if (uuidStr.isEmpty() && candidates.isEmpty()) return false
+
+        val nameClause = if (candidates.isNotEmpty()) {
+            "LOWER(username) IN (${candidates.joinToString(", ") { "LOWER(?)" }})"
+        } else {
+            "0 = 1"
+        }
 
         val sqlWhitelist = """
             SELECT 1 FROM whitelist 
-            WHERE (uuid = ? AND ? != '') OR LOWER(username) = LOWER(?) 
+            WHERE (uuid = ? AND ? != '') OR $nameClause
             LIMIT 1;
         """.trimIndent()
         try {
-            connection?.prepareStatement(sqlWhitelist)?.use { ps ->
-                ps.setString(1, uuidStr)
-                ps.setString(2, uuidStr)
-                ps.setString(3, username)
+            conn()?.prepareStatement(sqlWhitelist)?.use { ps ->
+                var idx = 1
+                ps.setString(idx++, uuidStr)
+                ps.setString(idx++, uuidStr)
+                for (candidate in candidates) {
+                    ps.setString(idx++, candidate)
+                }
                 ps.executeQuery().use { rs ->
                     if (rs.next()) return true
                 }
@@ -843,21 +930,96 @@ class DatabaseManager(private val plugin: Sponsys) {
         return false
     }
 
+    /**
+     * If a joining player matched the whitelist by username (for example, registered while Mojang or
+     * Geyser Global API was temporarily unreachable, or with a different Floodgate prefix format),
+     * migrates their whitelist row to their real [realUuid] and [realUsername].
+     * Returns true if a row was updated.
+     */
+    @Synchronized
+    fun syncWhitelistUuid(realUuid: UUID, realUsername: String, altNames: Collection<String> = emptyList()): Boolean {
+        val candidates = buildNameCandidates(realUsername, altNames)
+        if (candidates.isEmpty()) return false
+        val conn = conn() ?: return false
+
+        return try {
+            // Check if an exact UUID row already exists with the current username
+            var hasExactUuid = false
+            var exactUsernameMatches = false
+            conn.prepareStatement("SELECT username FROM whitelist WHERE uuid = ?").use { ps ->
+                ps.setString(1, realUuid.toString())
+                ps.executeQuery().use { rs ->
+                    if (rs.next()) {
+                        hasExactUuid = true
+                        exactUsernameMatches = rs.getString("username") == realUsername
+                    }
+                }
+            }
+
+            if (hasExactUuid) {
+                if (!exactUsernameMatches) {
+                    conn.prepareStatement("UPDATE whitelist SET username = ? WHERE uuid = ?").use { ps ->
+                        ps.setString(1, realUsername)
+                        ps.setString(2, realUuid.toString())
+                        ps.executeUpdate()
+                    }
+                }
+                // Remove any stale duplicate name-only/offline-UUID rows
+                val placeholders = candidates.joinToString(", ") { "LOWER(?)" }
+                conn.prepareStatement("DELETE FROM whitelist WHERE uuid != ? AND LOWER(username) IN ($placeholders)").use { ps ->
+                    ps.setString(1, realUuid.toString())
+                    candidates.forEachIndexed { i, c -> ps.setString(i + 2, c) }
+                    ps.executeUpdate()
+                }
+                return !exactUsernameMatches
+            }
+
+            // Look for an existing row under one of the candidate usernames
+            val placeholders = candidates.joinToString(", ") { "LOWER(?)" }
+            var foundAddedBy: String? = null
+            conn.prepareStatement("SELECT added_by FROM whitelist WHERE LOWER(username) IN ($placeholders) LIMIT 1").use { ps ->
+                candidates.forEachIndexed { i, c -> ps.setString(i + 1, c) }
+                ps.executeQuery().use { rs ->
+                    if (rs.next()) foundAddedBy = rs.getString("added_by")
+                }
+            }
+            if (foundAddedBy == null) return false
+
+            conn.prepareStatement("DELETE FROM whitelist WHERE LOWER(username) IN ($placeholders)").use { ps ->
+                candidates.forEachIndexed { i, c -> ps.setString(i + 1, c) }
+                ps.executeUpdate()
+            }
+            addWhitelist(realUuid, realUsername, foundAddedBy)
+            true
+        } catch (e: SQLException) {
+            e.printStackTrace()
+            false
+        }
+    }
+
     @Synchronized
     fun addWhitelist(uuid: UUID, username: String, addedBy: String): Boolean {
         return try {
             // Remove any stale entry with the same username under a different (e.g. offline vs online) UUID
-            connection?.prepareStatement("DELETE FROM whitelist WHERE LOWER(username) = LOWER(?) AND uuid != ?")?.use { del ->
+            conn()?.prepareStatement("DELETE FROM whitelist WHERE LOWER(username) = LOWER(?) AND uuid != ?")?.use { del ->
                 del.setString(1, username)
                 del.setString(2, uuid.toString())
                 del.executeUpdate()
             }
-            val sql = """
+            val sql = if (isMysql) {
+                """
+                INSERT INTO whitelist (uuid, username, added_by)
+                VALUES (?, ?, ?)
+                ON DUPLICATE KEY UPDATE username = VALUES(username), added_by = VALUES(added_by);
+                """.trimIndent()
+            } else {
+                """
                 INSERT INTO whitelist (uuid, username, added_by)
                 VALUES (?, ?, ?)
                 ON CONFLICT(uuid) DO UPDATE SET username = excluded.username, added_by = excluded.added_by;
-            """.trimIndent()
-            connection?.prepareStatement(sql)?.use { ps ->
+                """.trimIndent()
+            }
+            conn()?.prepareStatement(sql)?.use { ps ->
                 ps.setString(1, uuid.toString())
                 ps.setString(2, username)
                 ps.setString(3, addedBy)
@@ -870,28 +1032,49 @@ class DatabaseManager(private val plugin: Sponsys) {
     }
 
     @Synchronized
-    fun removeWhitelist(uuidOrName: String, removedBy: String): Boolean {
+    fun removeWhitelist(uuidOrName: String, removedBy: String, altNames: Collection<String> = emptyList()): Boolean {
+        val candidates = buildNameCandidates(uuidOrName, altNames)
+        val nameClause = if (candidates.isNotEmpty()) {
+            "LOWER(username) IN (${candidates.joinToString(", ") { "LOWER(?)" }})"
+        } else {
+            "LOWER(username) = LOWER(?)"
+        }
         val sql = """
             DELETE FROM whitelist 
-            WHERE uuid = ? OR LOWER(username) = LOWER(?);
+            WHERE uuid = ? OR $nameClause;
         """.trimIndent()
         return try {
-            val count = connection?.prepareStatement(sql)?.use { ps ->
-                ps.setString(1, uuidOrName)
-                ps.setString(2, uuidOrName)
+            val count = conn()?.prepareStatement(sql)?.use { ps ->
+                var idx = 1
+                ps.setString(idx++, uuidOrName)
+                if (candidates.isNotEmpty()) {
+                    for (c in candidates) ps.setString(idx++, c)
+                } else {
+                    ps.setString(idx, uuidOrName)
+                }
                 ps.executeUpdate()
             } ?: 0
 
             // Also cancel any unredeemed PENDING web referral for this player so they can re-register if needed
-            connection?.prepareStatement(
+            val refClause = if (candidates.isNotEmpty()) {
+                "LOWER(minecraft_username) IN (${candidates.joinToString(", ") { "LOWER(?)" }})"
+            } else {
+                "LOWER(minecraft_username) = LOWER(?)"
+            }
+            conn()?.prepareStatement(
                 """
                 UPDATE pending_referrals 
                 SET status = 'CANCELLED', resolved_at = CURRENT_TIMESTAMP 
-                WHERE status = 'PENDING' AND (minecraft_uuid = ? OR LOWER(minecraft_username) = LOWER(?));
+                WHERE status = 'PENDING' AND (minecraft_uuid = ? OR $refClause);
                 """.trimIndent()
             )?.use { ps ->
-                ps.setString(1, uuidOrName)
-                ps.setString(2, uuidOrName)
+                var idx = 1
+                ps.setString(idx++, uuidOrName)
+                if (candidates.isNotEmpty()) {
+                    for (c in candidates) ps.setString(idx++, c)
+                } else {
+                    ps.setString(idx, uuidOrName)
+                }
                 ps.executeUpdate()
             }
 
@@ -905,11 +1088,24 @@ class DatabaseManager(private val plugin: Sponsys) {
         }
     }
 
+    private fun buildNameCandidates(primary: String, altNames: Collection<String>): List<String> {
+        val seen = LinkedHashMap<String, String>()
+        fun add(raw: String) {
+            val trimmed = raw.trim()
+            if (trimmed.isNotEmpty()) {
+                seen.putIfAbsent(trimmed.lowercase(), trimmed)
+            }
+        }
+        add(primary)
+        altNames.forEach(::add)
+        return seen.values.toList()
+    }
+
     @Synchronized
     fun getWhitelistCount(): Int {
         val sql = "SELECT COUNT(*) FROM whitelist;"
         return try {
-            connection?.createStatement()?.use { stmt ->
+            conn()?.createStatement()?.use { stmt ->
                 stmt.executeQuery(sql).use { rs ->
                     if (rs.next()) rs.getInt(1) else 0
                 }
@@ -925,7 +1121,7 @@ class DatabaseManager(private val plugin: Sponsys) {
         val sql = "SELECT uuid, username, added_by, created_at FROM whitelist ORDER BY created_at DESC LIMIT ?;"
         val list = mutableListOf<WhitelistEntry>()
         try {
-            connection?.prepareStatement(sql)?.use { ps ->
+            conn()?.prepareStatement(sql)?.use { ps ->
                 ps.setInt(1, limit)
                 ps.executeQuery().use { rs ->
                     while (rs.next()) {

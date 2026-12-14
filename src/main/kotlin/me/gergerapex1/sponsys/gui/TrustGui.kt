@@ -48,6 +48,9 @@ class TrustGui(
         var page: Int = 0
         /** Slot -> player UUID represented by the head in that slot. */
         val headSlots = mutableMapOf<Int, UUID>()
+        /** Double-click revoke confirmation state for Bedrock clients using the chest GUI fallback. */
+        var pendingRevokeUuid: UUID? = null
+        var pendingRevokeAt: Long = 0L
         override fun getInventory(): Inventory = backing
     }
 
@@ -59,6 +62,7 @@ class TrustGui(
     // ------------------------------------------------------------------------------------------
 
     fun openMain(player: Player, page: Int = 0) {
+        if (page == 0 && plugin.geyserHook.openMainMenu(player)) return
         val holder = MainMenuHolder(player.uniqueId)
         holder.page = page
         holder.backing = Bukkit.createInventory(holder, MAIN_SIZE, mm.deserialize("<dark_gray>Trust & Sponsorship"))
@@ -67,6 +71,7 @@ class TrustGui(
     }
 
     fun openVouch(player: Player, page: Int = 0) {
+        if (page == 0 && plugin.geyserHook.openVouchMenu(player)) return
         val holder = VouchMenuHolder(player.uniqueId)
         holder.page = page
         holder.backing = Bukkit.createInventory(holder, VOUCH_SIZE, mm.deserialize("<dark_gray>Vouch for an Unverified Player"))
@@ -90,6 +95,7 @@ class TrustGui(
             return
         }
 
+        val isBedrock = plugin.geyserHook.isBedrockPlayer(player)
         // Slot 4: own head + stats
         val code = db.getOrCreateReferralCode(player.uniqueId)
         val pending = db.countPendingReferrals(player.uniqueId)
@@ -104,7 +110,7 @@ class TrustGui(
             add("<gray>Web Referral Code: <aqua><bold>$code")
             if (webUrl.isNotBlank()) add("<dark_gray>Share it at <white>$webUrl")
             add("")
-            add("<yellow>Click <gray>to copy your referral code")
+            add(if (isBedrock) "<yellow>Tap <gray>to print your referral code in chat" else "<yellow>Click <gray>to copy your referral code")
         }
         inv.setItem(PROFILE_SLOT, playerHead(profile.uuid, profile.username, "<gold><bold>${profile.username}", profileLore))
 
@@ -123,7 +129,7 @@ class TrustGui(
 
         slice.forEachIndexed { i, entry ->
             val slot = SPONSEE_SLOTS[i]
-            inv.setItem(slot, sponseeHead(entry))
+            inv.setItem(slot, sponseeHead(entry, isBedrock))
             holder.headSlots[slot] = entry.profile.uuid
         }
         if (holder.page > 0) inv.setItem(PREV_SPONSEE_SLOT, icon(Material.ARROW, "<yellow>Previous Page", listOf("<gray>Page ${holder.page}/$pages")))
@@ -157,7 +163,7 @@ class TrustGui(
         inv.setItem(CLOSE_SLOT_MAIN, icon(Material.BARRIER, "<red>Close", emptyList()))
     }
 
-    private fun sponseeHead(entry: SponseeEntry): ItemStack {
+    private fun sponseeHead(entry: SponseeEntry, isBedrockViewer: Boolean = false): ItemStack {
         val p = entry.profile
         val status = entry.sponsorship.status
         val required = service.graduationMinutes
@@ -180,7 +186,7 @@ class TrustGui(
             entry.sponsorship.createdAt?.let { add("<dark_gray>Sponsored since ${it.substringBefore(' ')}") }
             if (status == "ACTIVE") {
                 add("")
-                add("<red>Shift + Right-Click <gray>to revoke sponsorship")
+                add(if (isBedrockViewer) "<red>Tap twice <gray>to revoke sponsorship" else "<red>Shift + Right-Click <gray>to revoke sponsorship")
             }
         }
         return playerHead(p.uuid, p.username, "$statusColor${p.username}", lore)
@@ -265,20 +271,30 @@ class TrustGui(
     }
 
     private fun handleMainClick(player: Player, holder: MainMenuHolder, slot: Int, click: ClickType) {
+        val isBedrock = plugin.geyserHook.isBedrockPlayer(player)
         when (slot) {
             PROFILE_SLOT -> {
                 val code = db.getOrCreateReferralCode(player.uniqueId)
                 val url = plugin.config.getString("web.public-url").orEmpty()
-                player.sendMessage(
-                    Component.text("[TRUST] ", NamedTextColor.GOLD)
-                        .append(Component.text("Your referral code: ", NamedTextColor.YELLOW))
-                        .append(
-                            Component.text(code, NamedTextColor.AQUA)
-                                .clickEvent(ClickEvent.copyToClipboard(code))
-                                .hoverEvent(HoverEvent.showText(Component.text("Click to copy", NamedTextColor.GRAY)))
-                        )
-                        .append(Component.text(if (url.isNotBlank()) " - new players can register at $url" else "", NamedTextColor.GRAY))
-                )
+                if (isBedrock) {
+                    player.sendMessage(
+                        mm.deserialize("<gold><bold>[TRUST]</bold> <yellow>Your referral code: <aqua><bold>$code</bold></aqua>")
+                    )
+                    if (url.isNotBlank()) {
+                        player.sendMessage(mm.deserialize("<gray>New players can register at <aqua>$url</aqua>"))
+                    }
+                } else {
+                    player.sendMessage(
+                        Component.text("[TRUST] ", NamedTextColor.GOLD)
+                            .append(Component.text("Your referral code: ", NamedTextColor.YELLOW))
+                            .append(
+                                Component.text(code, NamedTextColor.AQUA)
+                                    .clickEvent(ClickEvent.copyToClipboard(code))
+                                    .hoverEvent(HoverEvent.showText(Component.text("Click to copy", NamedTextColor.GRAY)))
+                            )
+                            .append(Component.text(if (url.isNotBlank()) " - new players can register at $url" else "", NamedTextColor.GRAY))
+                    )
+                }
                 player.playSound(player.location, Sound.UI_BUTTON_CLICK, 0.6f, 1.4f)
             }
 
@@ -306,15 +322,30 @@ class TrustGui(
 
             else -> {
                 val sponseeUuid = holder.headSlots[slot] ?: return
-                if (click != ClickType.SHIFT_RIGHT) {
-                    player.sendActionBar(mm.deserialize("<gray>Shift + Right-Click an <aqua>ACTIVE</aqua> sponsee to revoke."))
-                    return
-                }
                 val sponsorship = db.getSponsorshipBySponsee(sponseeUuid)
                 if (sponsorship == null || sponsorship.sponsorUuid != player.uniqueId || sponsorship.status != "ACTIVE") {
                     player.sendMessage(Component.text("Only ACTIVE sponsorships can be revoked.", NamedTextColor.RED))
                     player.playSound(player.location, Sound.ENTITY_VILLAGER_NO, 0.7f, 1f)
                     return
+                }
+                if (click != ClickType.SHIFT_RIGHT) {
+                    if (isBedrock) {
+                        val now = System.currentTimeMillis()
+                        if (holder.pendingRevokeUuid == sponseeUuid && now - holder.pendingRevokeAt <= 5_000L) {
+                            holder.pendingRevokeUuid = null
+                        } else {
+                            holder.pendingRevokeUuid = sponseeUuid
+                            holder.pendingRevokeAt = now
+                            val sponseeName = db.getProfile(sponseeUuid)?.username ?: "this player"
+                            player.sendMessage(
+                                mm.deserialize("<yellow>Tap <aqua>$sponseeName</aqua> again within 5 seconds to confirm revoking sponsorship.")
+                            )
+                            return
+                        }
+                    } else {
+                        player.sendActionBar(mm.deserialize("<gray>Shift + Right-Click an <aqua>ACTIVE</aqua> sponsee to revoke."))
+                        return
+                    }
                 }
                 val result = service.revoke(player.uniqueId, player.name, sponseeUuid)
                 player.sendMessage(result.toComponent())
@@ -376,8 +407,13 @@ class TrustGui(
     private fun playerHead(uuid: UUID, name: String, displayName: String, lore: List<String>, online: Player? = null): ItemStack =
         ItemStack(Material.PLAYER_HEAD).apply {
             editMeta(SkullMeta::class.java) { meta ->
-                // Online players carry their full profile (with skin textures); offline ones get resolved by UUID/name.
-                meta.playerProfile = (online ?: Bukkit.getPlayer(uuid))?.playerProfile ?: Bukkit.createProfile(uuid, name)
+                // Online players carry their full profile (with skin textures); offline/Bedrock ones are resolved safely.
+                try {
+                    meta.playerProfile = (online ?: Bukkit.getPlayer(uuid))?.playerProfile
+                        ?: Bukkit.createProfile(uuid, name.take(16))
+                } catch (_: Throwable) {
+                    // Fallback to default skull texture if profile creation fails for non-standard names
+                }
                 meta.displayName(text(displayName))
                 meta.lore(lore.map(::text))
             }

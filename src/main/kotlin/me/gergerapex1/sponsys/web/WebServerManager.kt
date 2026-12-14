@@ -7,13 +7,13 @@ import com.google.gson.JsonParser
 import com.google.gson.JsonSyntaxException
 import io.javalin.Javalin
 import io.javalin.http.Context
-import me.gergerapex1.sponsys.Sponsys
 import me.gergerapex1.sponsys.database.DatabaseManager
 import me.gergerapex1.sponsys.database.data.TrustProfile
+import me.gergerapex1.sponsys.hook.geyser.BedrockResolution
+import me.gergerapex1.sponsys.hook.geyser.BedrockUtil
+import me.gergerapex1.sponsys.hook.geyser.GeyserGlobalApi
 import me.gergerapex1.sponsys.service.ActionResult
 import me.gergerapex1.sponsys.service.PenaltySeverity
-import me.gergerapex1.sponsys.service.TrustService
-import org.bukkit.Bukkit
 import java.io.File
 import java.net.URI
 import java.net.URLEncoder
@@ -25,55 +25,59 @@ import java.security.MessageDigest
 import java.time.Duration
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.TimeoutException
 
 /**
  * Embedded Javalin (Jetty) web server: serves the single-page UI and the REST API.
  *
- * Threading model:
- *  - Jetty worker threads handle requests; read-only endpoints query the (synchronized) DB directly.
- *  - Anything that mutates game state (vouch, ban, messages, console commands) is executed on the main
- *    server thread through [runOnMainThread] so the Bukkit API is never touched asynchronously.
+ * Platform-agnostic via [WebHost] — can run on either the Paper backend server or the Velocity proxy,
+ * controlled by `web.host-on` (`PAPER`, `VELOCITY`, or `BOTH`) and `web.enabled` in `config.yml`.
  */
 class WebServerManager(
-    private val plugin: Sponsys,
-    private val db: DatabaseManager,
-    private val service: TrustService
+    private val host: WebHost
 ) {
     private var app: Javalin? = null
     private val gson: Gson = GsonBuilder().disableHtmlEscaping().serializeNulls().create()
-    private val httpClient: HttpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build()
+    private val db: DatabaseManager get() = host.db
+
+    val isRunning: Boolean
+        get() = app != null
 
     private val registerLimiter = RateLimiter(maxHits = 5, windowMillis = 10 * 60_000L)
     private val lookupLimiter = RateLimiter(maxHits = 60, windowMillis = 60_000L)
     private val publicReadLimiter = RateLimiter(maxHits = 120, windowMillis = 60_000L)
     private val adminFailLimiter = RateLimiter(maxHits = 10, windowMillis = 10 * 60_000L)
 
-    /** Captured on the main thread at startup so request threads never call into Bukkit for it. */
-    @Volatile private var serverOnlineMode: Boolean = true
-
-    private val config get() = plugin.config
+    /** Captured at startup so request threads never need to touch platform internals for it. */
+    @Volatile
+    private var serverOnlineMode: Boolean = true
 
     // ------------------------------------------------------------------------------------------
     // Lifecycle
     // ------------------------------------------------------------------------------------------
 
     fun start() {
-        if (!config.getBoolean("web.enabled", true)) {
-            plugin.logger.info("Web server disabled in config.yml (web.enabled=false).")
+        if (!host.webEnabled) {
+            host.logInfo("Web server disabled in config.yml (web.enabled=false).")
             return
         }
-        serverOnlineMode = Bukkit.getOnlineMode()
-        val host = config.getString("web.host", "0.0.0.0") ?: "0.0.0.0"
-        val port = config.getInt("web.port", 8080)
+        if (!host.shouldStartWebServer) {
+            host.logInfo(
+                "Web server is configured to run on '${host.webHostOnRaw.uppercase()}' (web.host-on=${host.webHostOnRaw}); " +
+                        "skipping web server startup on ${host.platformName}."
+            )
+            return
+        }
 
-        // Jetty binds a socket and spins up threads - do it off the main thread so startup never stalls.
-        Bukkit.getScheduler().runTaskAsynchronously(plugin, Runnable {
+        serverOnlineMode = host.queryServerOnlineMode()
+        val bindHost = host.webBindHost
+        val port = host.webPort
+
+        // Jetty binds a socket and spins up threads - do it asynchronously so server/proxy startup never stalls.
+        host.runAsync(Runnable {
             val thread = Thread.currentThread()
             val previous = thread.contextClassLoader
             // Jetty/Javalin use the context class loader for ServiceLoader lookups; point it at our shaded copy.
-            thread.contextClassLoader = plugin.javaClass.classLoader
+            thread.contextClassLoader = host.pluginClassLoader
             try {
                 val server = Javalin.create { cfg ->
                     cfg.showJavalinBanner = false
@@ -81,11 +85,11 @@ class WebServerManager(
                     cfg.router.ignoreTrailingSlashes = true
                 }
                 registerRoutes(server)
-                server.start(host, port)
+                server.start(bindHost, port)
                 app = server
-                plugin.logger.info("Web dashboard listening on http://$host:$port")
+                host.logInfo("Web dashboard (${host.platformName}) listening on http://$bindHost:$port")
             } catch (e: Exception) {
-                plugin.logger.severe("Failed to start web server on $host:$port - ${e.message}")
+                host.logError("Failed to start web server on $bindHost:$port - ${e.message}")
             } finally {
                 thread.contextClassLoader = previous
             }
@@ -97,12 +101,12 @@ class WebServerManager(
         app = null
         val thread = Thread.currentThread()
         val previous = thread.contextClassLoader
-        thread.contextClassLoader = plugin.javaClass.classLoader
+        thread.contextClassLoader = host.pluginClassLoader
         try {
             server.stop()
-            plugin.logger.info("Web server stopped.")
+            host.logInfo("Web server stopped.")
         } catch (e: Exception) {
-            plugin.logger.warning("Error while stopping web server: ${e.message}")
+            host.logWarn("Error while stopping web server: ${e.message}")
         } finally {
             thread.contextClassLoader = previous
         }
@@ -121,12 +125,16 @@ class WebServerManager(
             ctx.header("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
             ctx.header("Cross-Origin-Opener-Policy", "same-origin")
             ctx.header("Cross-Origin-Resource-Policy", "same-origin")
-            if (ctx.path().startsWith("/api/")) ctx.header("Cache-Control", "no-store")
+            if (ctx.path().startsWith("/api/bedrock-avatar/")) {
+                ctx.header("Cache-Control", "public, max-age=1800")
+            } else if (ctx.path().startsWith("/api/")) {
+                ctx.header("Cache-Control", "no-store")
+            }
         }
 
         server.exception(JsonSyntaxException::class.java) { _, ctx -> ctx.sendError(400, "Malformed JSON body.") }
         server.exception(Exception::class.java) { e, ctx ->
-            plugin.logger.warning("Web request ${ctx.method()} ${ctx.path()} failed: ${e.message}")
+            host.logWarn("Web request ${ctx.method()} ${ctx.path()} failed: ${e.message}")
             ctx.sendError(500, "Internal server error.")
         }
         server.error(404) { ctx ->
@@ -152,6 +160,7 @@ class WebServerManager(
         server.get("/api/config") { ctx -> if (requirePublicRateLimit(ctx)) handleConfig(ctx) }
         server.get("/api/players") { ctx -> if (requirePublicRateLimit(ctx)) handlePlayers(ctx) }
         server.get("/api/tree") { ctx -> if (requirePublicRateLimit(ctx)) handleTree(ctx) }
+        server.get("/api/bedrock-avatar/{xuid}/{size}") { ctx -> handleBedrockAvatar(ctx) }
         server.get("/api/referral/{code}") { ctx -> handleReferralLookup(ctx) }
         server.get("/api/register") { ctx -> ctx.redirect("/#register") }
         server.post("/api/register") { ctx -> handleRegister(ctx) }
@@ -173,9 +182,12 @@ class WebServerManager(
      * Serves plugins/sponsys/web/index.html if present (so owners can customise it), otherwise the bundled copy.
      */
     private fun loadIndexHtml(): String {
-        val override = File(plugin.dataFolder, "web/index.html")
+        val override = File(host.dataFolder, "web/index.html")
         if (override.isFile) return override.readText(StandardCharsets.UTF_8)
-        return plugin.javaClass.getResourceAsStream("/web/index.html")?.use { it.readBytes().toString(StandardCharsets.UTF_8) }
+        return host.pluginClassLoader.getResourceAsStream("web/index.html")
+            ?.use { it.readBytes().toString(StandardCharsets.UTF_8) }
+            ?: javaClass.getResourceAsStream("/web/index.html")
+                ?.use { it.readBytes().toString(StandardCharsets.UTF_8) }
             ?: "<h1>index.html missing from plugin jar</h1>"
     }
 
@@ -187,6 +199,7 @@ class WebServerManager(
         ctx.sendJson(
             mapOf(
                 "name" to "TrustSponsor Web API",
+                "hostedOn" to host.platformName,
                 "endpoints" to listOf(
                     "/api/config",
                     "/api/players",
@@ -207,12 +220,13 @@ class WebServerManager(
     private fun handleWhitelistInfo(ctx: Context) {
         ctx.sendJson(
             mapOf(
-                "whitelistEnabled" to config.getBoolean("whitelist.enabled", true),
-                "requireReferral" to config.getBoolean("whitelist.require-referral", false),
+                "hostedOn" to host.platformName,
+                "whitelistEnabled" to host.whitelistEnabled,
+                "requireReferral" to host.requireReferral,
                 "whitelistedCount" to db.getWhitelistCount(),
-                "publicUrl" to plugin.velocityHook.getPublicUrl(),
-                "mainServer" to plugin.velocityHook.mainServer,
-                "limboServer" to plugin.velocityHook.limboServer,
+                "publicUrl" to host.publicUrl,
+                "mainServer" to host.velocityMainServer,
+                "limboServer" to host.velocityLimboServer,
                 "endpoints" to mapOf(
                     "register" to "POST /api/register (or POST /api/whitelist)",
                     "check" to "GET /api/whitelist/{usernameOrUuid}"
@@ -225,18 +239,21 @@ class WebServerManager(
         val target = ctx.pathParam("target").trim()
         val nameParam = ctx.queryParam("name")?.trim()?.takeIf { it.isNotEmpty() } ?: target
         val uuid = runCatching { UUID.fromString(target) }.getOrNull()
-        val whitelistEnabled = config.getBoolean("whitelist.enabled", true)
-        val isOp = uuid != null && runCatching { Bukkit.getOfflinePlayer(uuid).isOp }.getOrDefault(false)
-        val isWhitelisted = !whitelistEnabled || isOp || db.isWhitelisted(uuid, nameParam)
+        val whitelistEnabled = host.whitelistEnabled
+        val isOp = uuid != null && host.isOperatorOrBypass(uuid)
+        val candidates = host.candidateNames(nameParam)
+        val isWhitelisted = !whitelistEnabled || isOp || db.isWhitelisted(uuid, nameParam, candidates)
+        val isBedrock = host.isBedrockPlayer(uuid) || host.isBedrockInput(nameParam)
         ctx.sendJson(
             mapOf(
                 "target" to target,
                 "username" to nameParam,
                 "whitelisted" to isWhitelisted,
                 "whitelistEnabled" to whitelistEnabled,
-                "publicUrl" to plugin.velocityHook.getPublicUrl(),
-                "mainServer" to plugin.velocityHook.mainServer,
-                "limboServer" to plugin.velocityHook.limboServer
+                "isBedrock" to isBedrock,
+                "publicUrl" to host.publicUrl,
+                "mainServer" to host.velocityMainServer,
+                "limboServer" to host.velocityLimboServer
             )
         )
     }
@@ -244,28 +261,46 @@ class WebServerManager(
     private fun handleConfig(ctx: Context) {
         ctx.sendJson(
             mapOf(
-                "serverName" to config.getString("web.server-name", "Minecraft Server"),
-                "serverAddress" to config.getString("web.server-address", ""),
-                "memberThreshold" to service.memberThreshold,
-                "sponsorThreshold" to service.sponsorThreshold,
-                "graduationMinutes" to service.graduationMinutes,
-                "referralExpiryDays" to service.referralExpiryDays,
-                "whitelistEnabled" to config.getBoolean("whitelist.enabled", true),
-                "requireReferral" to config.getBoolean("whitelist.require-referral", false)
+                "hostedOn" to host.platformName,
+                "serverName" to host.serverName,
+                "serverAddress" to host.serverAddress,
+                "memberThreshold" to host.memberThreshold,
+                "sponsorThreshold" to host.sponsorThreshold,
+                "graduationMinutes" to host.graduationMinutes,
+                "referralExpiryDays" to host.referralExpiryDays,
+                "whitelistEnabled" to host.whitelistEnabled,
+                "requireReferral" to host.requireReferral,
+                "geyserEnabled" to host.geyserEnabled,
+                "bedrockPrefix" to host.bedrockPrefix,
+                "bedrockReplaceSpaces" to host.bedrockReplaceSpaces,
+                "bedrockAddress" to host.bedrockAddress,
+                "bedrockPort" to host.bedrockPort
             )
         )
     }
 
+    private fun handleBedrockAvatar(ctx: Context) {
+        val size = ctx.pathParam("size").toIntOrNull()?.coerceIn(16, 256) ?: 32
+        val xuid = BedrockUtil.parseXuid(ctx.pathParam("xuid"))
+        val textureId = xuid?.let { GeyserGlobalApi.lookupSkinTextureId(it) }
+            ?.takeIf { SKIN_TEXTURE_REGEX.matches(it) }
+        val target = textureId ?: "MHF_Steve"
+        ctx.redirect("https://mc-heads.net/avatar/$target/$size")
+    }
+
     private fun handlePlayers(ctx: Context) {
-        val online = plugin.onlinePlayers
-        val graduation = service.graduationMinutes
+        val online = host.onlinePlayerUuids
+        val graduation = host.graduationMinutes
         val players = db.getAllPlayerOverviews().map { o ->
             val p = o.profile
+            val isBedrock = host.isBedrockPlayer(p.uuid)
             linkedMapOf(
                 "uuid" to p.uuid.toString(),
                 "username" to p.username,
+                "bedrock" to isBedrock,
+                "xuid" to host.getXuid(p.uuid),
                 "trustScore" to p.trustScore,
-                "tier" to service.tierOf(p.trustScore),
+                "tier" to host.tierOf(p.trustScore),
                 "usedSlots" to p.usedSlots,
                 "maxSlots" to p.maxSlots,
                 "playtimeMinutes" to p.playtimeMinutes,
@@ -282,7 +317,7 @@ class WebServerManager(
 
     private fun handleTree(ctx: Context) {
         val includeAll = ctx.queryParam("all")?.toBoolean() ?: false
-        val online = plugin.onlinePlayers
+        val online = host.onlinePlayerUuids
         val players = db.getAllPlayerOverviews()
         val sponsorships = db.getAllSponsorships()
 
@@ -295,8 +330,10 @@ class WebServerManager(
                 linkedMapOf(
                     "id" to o.profile.uuid.toString(),
                     "username" to o.profile.username,
+                    "bedrock" to host.isBedrockPlayer(o.profile.uuid),
+                    "xuid" to host.getXuid(o.profile.uuid),
                     "trustScore" to o.profile.trustScore,
-                    "tier" to service.tierOf(o.profile.trustScore),
+                    "tier" to host.tierOf(o.profile.trustScore),
                     // Node colour = how this player entered the tree; ROOT = has no sponsor.
                     "status" to (o.sponsorshipStatus ?: "ROOT"),
                     "online" to (o.profile.uuid in online)
@@ -324,8 +361,8 @@ class WebServerManager(
         val sponsor = resolveReferrer(raw) ?: return ctx.sendJson(
             mapOf("valid" to false, "message" to "No player found with that referral code or username.")
         )
-        val available = service.availableSlots(sponsor)
-        val eligible = sponsor.trustScore >= service.sponsorThreshold
+        val available = host.availableSlots(sponsor)
+        val eligible = sponsor.trustScore >= host.sponsorThreshold
         ctx.sendJson(
             mapOf(
                 "valid" to (eligible && available > 0),
@@ -333,12 +370,12 @@ class WebServerManager(
                     "uuid" to sponsor.uuid.toString(),
                     "username" to sponsor.username,
                     "trustScore" to sponsor.trustScore,
-                    "tier" to service.tierOf(sponsor.trustScore),
+                    "tier" to host.tierOf(sponsor.trustScore),
                     "maxSlots" to sponsor.maxSlots,
                     "availableSlots" to available
                 ),
                 "message" to when {
-                    !eligible -> "${sponsor.username} needs ${service.sponsorThreshold} Trust Score to sponsor (currently ${sponsor.trustScore})."
+                    !eligible -> "${sponsor.username} needs ${host.sponsorThreshold} Trust Score to sponsor (currently ${sponsor.trustScore})."
                     available <= 0 -> "${sponsor.username} has no free sponsor slots right now."
                     else -> "${sponsor.username} can sponsor you ($available slot${if (available == 1) "" else "s"} free)."
                 }
@@ -356,13 +393,22 @@ class WebServerManager(
         val username = body.string("minecraftUsername")?.trim().orEmpty()
         val code = body.string("referralCode")?.trim().orEmpty()
         val discord = body.string("discordTag")?.trim()?.takeIf { it.isNotEmpty() }
+        val platformParam = (body.string("platform") ?: body.string("edition"))?.trim()?.lowercase()
 
-        if (!USERNAME_REGEX.matches(username)) {
-            return ctx.sendError(400, "Minecraft usernames are 3-16 characters: letters, numbers and underscores only.")
+        val isBedrock = host.geyserEnabled && host.isBedrockInput(username, platformParam)
+
+        if (isBedrock) {
+            if (!BedrockUtil.isValidBedrockGamertag(username, host.bedrockPrefix)) {
+                return ctx.sendError(400, "Bedrock Gamertags are 3-16 characters: letters, numbers, spaces, underscores or hyphens.")
+            }
+        } else {
+            if (!USERNAME_REGEX.matches(username)) {
+                val hint = if (host.geyserEnabled) " (Playing on Bedrock? Select Bedrock Edition or include '${host.bedrockPrefix}'.)" else ""
+                return ctx.sendError(400, "Minecraft usernames are 3-16 characters: letters, numbers and underscores only.$hint")
+            }
         }
 
-        val requireReferral = config.getBoolean("whitelist.require-referral", false)
-        if (requireReferral && code.isEmpty()) {
+        if (host.requireReferral && code.isEmpty()) {
             return ctx.sendError(400, "A referral code (or sponsor username) is required to register.")
         }
         if (discord != null && (discord.length > 64 || !DISCORD_REGEX.matches(discord))) {
@@ -371,11 +417,14 @@ class WebServerManager(
 
         val sponsor = if (code.isNotEmpty()) {
             val s = resolveReferrer(code) ?: return ctx.sendError(404, "That referral code or sponsor username does not exist.")
-            if (s.username.equals(username, ignoreCase = true)) return ctx.sendError(400, "You cannot refer yourself.")
-            if (s.trustScore < service.sponsorThreshold) {
-                return ctx.sendError(403, "${s.username} needs at least ${service.sponsorThreshold} Trust Score to sponsor players.")
+            val inputCandidates = host.candidateNames(username)
+            if (inputCandidates.any { it.equals(s.username, ignoreCase = true) }) {
+                return ctx.sendError(400, "You cannot refer yourself.")
             }
-            if (service.availableSlots(s) <= 0) {
+            if (s.trustScore < host.sponsorThreshold) {
+                return ctx.sendError(403, "${s.username} needs at least ${host.sponsorThreshold} Trust Score to sponsor players.")
+            }
+            if (host.availableSlots(s) <= 0) {
                 return ctx.sendError(409, "${s.username} has no free sponsor slots right now.")
             }
             s
@@ -383,78 +432,112 @@ class WebServerManager(
             null
         }
 
-        // Resolve the real account UUID (online-mode only). Also rejects names that don't exist.
+        // Resolve real account UUID (Bedrock via Floodgate/Geyser Global API, or Java via Mojang API).
         var resolvedName = username
         var resolvedUuid: UUID? = null
-        if (serverOnlineMode && config.getBoolean("web.mojang-lookup", true)) {
-            when (val lookup = lookupMojang(username)) {
-                is MojangLookup.Found -> { resolvedUuid = lookup.uuid; resolvedName = lookup.name }
-                MojangLookup.NotFound -> return ctx.sendError(404, "No Minecraft account named '$username' exists.")
-                MojangLookup.Unavailable -> plugin.logger.warning("Mojang API unavailable; registering '$username' by name only.")
+        var bedrockGamertag: String? = null
+        var isLinkedJava = false
+
+        if (isBedrock) {
+            when (val lookup = host.resolveBedrockAccount(username)) {
+                is BedrockResolution.Found -> {
+                    resolvedUuid = lookup.uuid
+                    resolvedName = lookup.javaUsername
+                    bedrockGamertag = lookup.gamertag
+                    isLinkedJava = lookup.isLinkedJava
+                }
+                is BedrockResolution.NotFound -> {
+                    return ctx.sendError(404, "No Xbox / Bedrock account named '${lookup.gamertag}' was found.")
+                }
+                is BedrockResolution.Invalid -> {
+                    return ctx.sendError(400, lookup.reason)
+                }
+            }
+        } else {
+            if (serverOnlineMode && host.mojangLookup) {
+                when (val lookup = lookupMojangAccount(username)) {
+                    is MojangLookup.Found -> { resolvedUuid = lookup.uuid; resolvedName = lookup.name }
+                    MojangLookup.NotFound -> return ctx.sendError(404, "No Java Minecraft account named '$username' exists.")
+                    MojangLookup.Unavailable -> host.logWarn("Mojang API unavailable; registering '$username' by name only.")
+                }
+            }
+            if (resolvedUuid == null) {
+                resolvedUuid = UUID.nameUUIDFromBytes("OfflinePlayer:$resolvedName".toByteArray(StandardCharsets.UTF_8))
             }
         }
-        if (resolvedUuid == null) {
-            resolvedUuid = UUID.nameUUIDFromBytes("OfflinePlayer:$resolvedName".toByteArray(StandardCharsets.UTF_8))
+
+        if (sponsor != null && sponsor.uuid == resolvedUuid) {
+            return ctx.sendError(400, "You cannot refer yourself.")
         }
 
-        if (db.isWhitelisted(resolvedUuid, resolvedName)) {
-            val sponsorProfile = db.getSponsorshipBySponsee(resolvedUuid)?.let { db.getProfile(it.sponsorUuid) }
-            Bukkit.getScheduler().runTask(plugin, Runnable {
-                plugin.velocityHook.onPlayerWhitelisted(resolvedUuid, resolvedName)
-            })
+        val finalUuid = resolvedUuid!!
+        val candidates = host.candidateNames(resolvedName)
+        val platformLabel = if (isBedrock) "bedrock" else "java"
+        val defaultAddr = host.serverAddress.ifBlank { "your-server-ip:25565" }
+        val bedrockAddr = host.bedrockAddress.ifBlank { host.serverAddress.ifBlank { "your-server-ip" } }
+        val bedrockPort = host.bedrockPort
+
+        if (db.isWhitelisted(finalUuid, resolvedName, candidates)) {
+            val sponsorProfile = db.getSponsorshipBySponsee(finalUuid)?.let { db.getProfile(it.sponsorUuid) }
+            host.onPlayerRegistered(finalUuid, resolvedName, sponsorUuid = null, syncWhitelist = false)
             return ctx.sendJson(
                 mapOf(
                     "success" to true,
                     "whitelisted" to true,
                     "alreadyWhitelisted" to true,
+                    "platform" to platformLabel,
                     "minecraftUsername" to resolvedName,
+                    "bedrockGamertag" to bedrockGamertag,
+                    "isLinkedJava" to isLinkedJava,
                     "hasSponsor" to (sponsorProfile != null),
                     "sponsor" to sponsorProfile?.username,
-                    "serverAddress" to config.getString("web.server-address", "your-server-ip:25565"),
+                    "serverAddress" to defaultAddr,
+                    "bedrockAddress" to bedrockAddr,
+                    "bedrockPort" to bedrockPort,
                     "message" to "$resolvedName is already registered and whitelisted! You can connect to the server."
                 )
             )
         }
 
-        val existing = resolvedUuid.let { db.getProfile(it) } ?: db.getProfileByName(resolvedName)
+        val existing = db.getProfile(finalUuid) ?: db.getProfileByName(resolvedName, candidates)
         if (existing != null) {
-            if (existing.trustScore >= service.memberThreshold) {
-                db.addWhitelist(resolvedUuid, resolvedName, "VERIFIED_MEMBER")
-                db.logAudit("WEB", "REGISTER", resolvedName, "Verified member re-whitelisted themselves")
-                Bukkit.getScheduler().runTask(plugin, Runnable {
-                    if (config.getBoolean("whitelist.sync-bukkit-whitelist", true)) {
-                        Bukkit.getOfflinePlayer(resolvedUuid).isWhitelisted = true
-                    }
-                    plugin.velocityHook.onPlayerWhitelisted(resolvedUuid, resolvedName)
-                })
+            if (existing.trustScore >= host.memberThreshold) {
+                db.addWhitelist(finalUuid, resolvedName, "VERIFIED_MEMBER")
+                db.logAudit("WEB", "REGISTER", resolvedName, "Verified member re-whitelisted themselves ($platformLabel)")
+                host.onPlayerRegistered(finalUuid, resolvedName, sponsorUuid = null, syncWhitelist = true)
                 return ctx.sendJson(
                     mapOf(
                         "success" to true,
                         "whitelisted" to true,
+                        "platform" to platformLabel,
                         "minecraftUsername" to resolvedName,
+                        "bedrockGamertag" to bedrockGamertag,
+                        "isLinkedJava" to isLinkedJava,
                         "hasSponsor" to false,
-                        "serverAddress" to config.getString("web.server-address", "your-server-ip:25565"),
+                        "serverAddress" to defaultAddr,
+                        "bedrockAddress" to bedrockAddr,
+                        "bedrockPort" to bedrockPort,
                         "message" to "Welcome back, $resolvedName! You are a verified member and have been whitelisted."
                     )
                 )
             }
             if (sponsor != null && db.getSponsorshipBySponsee(existing.uuid) != null) {
-                db.addWhitelist(resolvedUuid, resolvedName, "EXISTING_SPONSEE")
+                db.addWhitelist(finalUuid, resolvedName, "EXISTING_SPONSEE")
                 val activeSponsor = db.getSponsorshipBySponsee(existing.uuid)?.let { db.getProfile(it.sponsorUuid)?.username }
-                Bukkit.getScheduler().runTask(plugin, Runnable {
-                    if (config.getBoolean("whitelist.sync-bukkit-whitelist", true)) {
-                        Bukkit.getOfflinePlayer(resolvedUuid).isWhitelisted = true
-                    }
-                    plugin.velocityHook.onPlayerWhitelisted(resolvedUuid, resolvedName)
-                })
+                host.onPlayerRegistered(finalUuid, resolvedName, sponsorUuid = null, syncWhitelist = true)
                 return ctx.sendJson(
                     mapOf(
                         "success" to true,
                         "whitelisted" to true,
+                        "platform" to platformLabel,
                         "minecraftUsername" to resolvedName,
+                        "bedrockGamertag" to bedrockGamertag,
+                        "isLinkedJava" to isLinkedJava,
                         "hasSponsor" to true,
                         "sponsor" to activeSponsor,
-                        "serverAddress" to config.getString("web.server-address", "your-server-ip:25565"),
+                        "serverAddress" to defaultAddr,
+                        "bedrockAddress" to bedrockAddr,
+                        "bedrockPort" to bedrockPort,
                         "message" to "$resolvedName already has a sponsor ($activeSponsor) and has been whitelisted."
                     )
                 )
@@ -462,50 +545,44 @@ class WebServerManager(
         }
 
         var id: Int? = null
+        val platformNote = if (isBedrock) {
+            if (isLinkedJava) " [Bedrock:$bedrockGamertag -> Linked Java]" else " [Bedrock:$bedrockGamertag]"
+        } else ""
+
         if (sponsor != null) {
             val canonicalCode = db.getOrCreateReferralCode(sponsor.uuid)
-            id = db.createPendingReferral(resolvedName, resolvedUuid, sponsor.uuid, canonicalCode, discord, ip)
+            id = db.createPendingReferral(resolvedName, finalUuid, sponsor.uuid, canonicalCode, discord, ip, candidates)
                 ?: return ctx.sendError(409, "$resolvedName already has a pending registration.")
-            db.addWhitelist(resolvedUuid, resolvedName, "REFERRAL:${sponsor.username}")
-            db.logAudit("WEB", "REGISTER", resolvedName, "Referral #$id via ${sponsor.username}${discord?.let { " | discord=$it" } ?: ""}")
+            db.addWhitelist(finalUuid, resolvedName, "REFERRAL:${sponsor.username}")
+            db.logAudit("WEB", "REGISTER", resolvedName, "Referral #$id via ${sponsor.username}$platformNote${discord?.let { " | discord=$it" } ?: ""}")
         } else {
-            db.addWhitelist(resolvedUuid, resolvedName, "WEB")
-            db.logAudit("WEB", "REGISTER", resolvedName, "Direct web whitelist registration${discord?.let { " | discord=$it" } ?: ""}")
+            db.addWhitelist(finalUuid, resolvedName, if (isBedrock) "WEB_BEDROCK" else "WEB")
+            db.logAudit("WEB", "REGISTER", resolvedName, "Direct web whitelist registration$platformNote${discord?.let { " | discord=$it" } ?: ""}")
         }
 
-        // Notify the sponsor (if any), update Bukkit whitelist, and signal Velocity to move player from Limbo to Main
-        val sponsorUuid = sponsor?.uuid
-        val finalName = resolvedName
-        val finalUuid = resolvedUuid
-        Bukkit.getScheduler().runTask(plugin, Runnable {
-            if (config.getBoolean("whitelist.sync-bukkit-whitelist", true)) {
-                val op = Bukkit.getOfflinePlayer(finalUuid)
-                op.isWhitelisted = true
-            }
-            plugin.velocityHook.onPlayerWhitelisted(finalUuid, finalName)
-            if (sponsorUuid != null) {
-                Bukkit.getPlayer(sponsorUuid)?.sendMessage(
-                    plugin.mm.deserialize("<gold><bold>[TRUST]</bold> <yellow>$finalName registered on the website with your referral code. They'll be auto-vouched when they join.")
-                )
-                val joined = Bukkit.getPlayer(finalUuid) ?: Bukkit.getPlayerExact(finalName)
-                if (joined != null) service.applyPendingReferral(joined)
-            }
-        })
+        // Notify sponsor, sync whitelist, and transfer waiting Limbo players to Main server
+        host.onPlayerRegistered(finalUuid, resolvedName, sponsorUuid = sponsor?.uuid, syncWhitelist = true)
 
+        val linkInfo = if (isBedrock && isLinkedJava) " (Geyser linked Java account: $resolvedName)" else ""
         ctx.sendJson(
             mapOf(
                 "success" to true,
                 "whitelisted" to true,
+                "platform" to platformLabel,
                 "referralId" to id,
                 "minecraftUsername" to resolvedName,
+                "bedrockGamertag" to bedrockGamertag,
+                "isLinkedJava" to isLinkedJava,
                 "sponsor" to sponsor?.username,
                 "hasSponsor" to (sponsor != null),
-                "serverAddress" to config.getString("web.server-address", ""),
-                "expiresInDays" to if (sponsor != null) service.referralExpiryDays else null,
+                "serverAddress" to host.serverAddress,
+                "bedrockAddress" to bedrockAddr,
+                "bedrockPort" to bedrockPort,
+                "expiresInDays" to if (sponsor != null) host.referralExpiryDays else null,
                 "message" to if (sponsor != null) {
-                    "Registered and whitelisted! Join the server as $resolvedName within ${service.referralExpiryDays} days and ${sponsor.username} will automatically vouch for you."
+                    "Registered and whitelisted$linkInfo! Join the server as $resolvedName within ${host.referralExpiryDays} days and ${sponsor.username} will automatically vouch for you."
                 } else {
-                    "Registered and whitelisted! You can now join the server as $resolvedName."
+                    "Registered and whitelisted$linkInfo! You can now join the server as $resolvedName."
                 }
             ),
             201
@@ -533,15 +610,13 @@ class WebServerManager(
     private fun requireVelocityOrAdmin(ctx: Context): Boolean {
         val ip = clientIp(ctx)
 
-        val allowedIps = config.getStringList("velocity.allowed-ips")
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
+        val allowedIps = host.velocityAllowedIps
         if (allowedIps.isNotEmpty() && ip !in allowedIps) {
             ctx.sendError(403, "Forbidden: IP $ip is not in velocity.allowed-ips.")
             return false
         }
 
-        if (!config.getBoolean("velocity.require-api-token", true)) {
+        if (!host.velocityRequireApiToken) {
             return requirePublicRateLimit(ctx)
         }
 
@@ -550,8 +625,8 @@ class WebServerManager(
             return false
         }
 
-        val velocityToken = config.getString("velocity.api-token").orEmpty().trim()
-        val adminToken = config.getString("web.admin-token").orEmpty().trim()
+        val velocityToken = host.velocityApiToken.trim()
+        val adminToken = host.adminToken.trim()
 
         val validVelocityToken = velocityToken.isNotEmpty() && velocityToken != DEFAULT_TOKEN_PLACEHOLDER
         val validAdminToken = adminToken.isNotEmpty() && adminToken != DEFAULT_TOKEN_PLACEHOLDER
@@ -586,7 +661,7 @@ class WebServerManager(
             ctx.sendError(429, "Too many failed login attempts. Try again later.")
             return false
         }
-        val configured = config.getString("web.admin-token").orEmpty()
+        val configured = host.adminToken.trim()
         if (configured.isBlank() || configured == DEFAULT_TOKEN_PLACEHOLDER) {
             ctx.sendError(503, "Admin API disabled: set web.admin-token in config.yml.")
             return false
@@ -623,69 +698,94 @@ class WebServerManager(
             linkedMapOf(
                 "uuid" to it.uuid.toString(),
                 "username" to it.username,
+                "bedrock" to host.isBedrockPlayer(it.uuid),
+                "xuid" to host.getXuid(it.uuid),
                 "addedBy" to it.addedBy,
                 "createdAt" to it.createdAt
             )
         }
-        ctx.sendJson(mapOf(
-            "referrals" to referrals,
-            "auditLogs" to logs,
-            "whitelist" to whitelist,
-            "whitelistCount" to db.getWhitelistCount()
-        ))
+        ctx.sendJson(
+            mapOf(
+                "hostedOn" to host.platformName,
+                "referrals" to referrals,
+                "auditLogs" to logs,
+                "whitelist" to whitelist,
+                "whitelistCount" to db.getWhitelistCount()
+            )
+        )
     }
 
     private fun handleAdminAction(ctx: Context) {
         val body = parseBody(ctx) ?: return
         val action = body.string("action")?.uppercase()?.trim().orEmpty()
-        val actor = "WEB:" + (body.string("staffName")?.trim()?.takeIf { USERNAME_REGEX.matches(it) } ?: "admin")
+        val prefix = host.bedrockPrefix
+        val actor = "WEB:" + (body.string("staffName")?.trim()?.takeIf { BedrockUtil.isValidAnyUsername(it, prefix) } ?: "admin")
 
         if (action == "CANCEL_REFERRAL") {
             val id = body.int("referralId") ?: return ctx.sendError(400, "referralId is required.")
-            return respondAction(ctx, runOnMainThread { service.cancelReferral(id, actor) })
+            return respondAction(ctx, host.cancelReferral(id, actor))
         }
 
         if (action == "WHITELIST_ADD") {
             val target = body.string("target")?.trim().orEmpty()
             if (target.isEmpty()) return ctx.sendError(400, "target (username or UUID) is required.")
-            return respondAction(ctx, runOnMainThread { service.addWhitelist(target, actor) })
+            val platform = body.string("platform")?.trim()?.lowercase()
+            if (host.isBedrockInput(target, platform)) {
+                return when (val resolved = host.resolveBedrockAccount(target)) {
+                    is BedrockResolution.Found -> {
+                        val note = if (resolved.isLinkedJava) {
+                            "Bedrock (${resolved.gamertag}) -> Linked Java account"
+                        } else {
+                            "Bedrock (${resolved.gamertag})"
+                        }
+                        respondAction(ctx, host.addWhitelistResolved(resolved.uuid, resolved.javaUsername, actor, note))
+                    }
+                    is BedrockResolution.NotFound -> ctx.sendError(404, "No Xbox / Bedrock account named '${resolved.gamertag}' was found.")
+                    is BedrockResolution.Invalid -> ctx.sendError(400, resolved.reason)
+                }
+            }
+            return respondAction(ctx, host.addWhitelist(target, actor))
         }
 
         if (action == "WHITELIST_REMOVE") {
             val target = body.string("target")?.trim().orEmpty()
             if (target.isEmpty()) return ctx.sendError(400, "target (username or UUID) is required.")
-            return respondAction(ctx, runOnMainThread { service.removeWhitelist(target, actor) })
+            return respondAction(ctx, host.removeWhitelist(target, actor))
         }
 
         val targetRaw = body.string("target")?.trim().orEmpty()
         if (targetRaw.isEmpty()) return ctx.sendError(400, "target (username or UUID) is required.")
-        val target = db.findProfile(targetRaw) ?: return ctx.sendError(404, "Player '$targetRaw' not found.")
+        val target = db.findProfile(targetRaw, host.candidateNames(targetRaw))
+            ?: return ctx.sendError(404, "Player '$targetRaw' not found.")
 
         val result: ActionResult = when (action) {
             "PENALIZE" -> {
                 val severity = body.string("severity")?.uppercase()?.let { s -> PenaltySeverity.entries.firstOrNull { it.name == s } }
                     ?: return ctx.sendError(400, "severity must be one of WARN, TEMPBAN, PERMBAN.")
                 val reason = body.string("reason")
-                runOnMainThread { service.penalize(target.uuid, severity, actor, reason) }
+                host.penalize(target.uuid, severity, actor, reason)
             }
 
             "SET_SCORE" -> {
                 val score = body.int("score") ?: return ctx.sendError(400, "score (0-100) is required.")
                 if (score !in 0..100) return ctx.sendError(400, "score must be between 0 and 100.")
-                runOnMainThread { service.setScore(target.uuid, score, actor) }
+                host.setScore(target.uuid, score, actor)
             }
 
-            "REVOKE", "REVOKE_SPONSORSHIP" -> runOnMainThread { service.adminRevoke(target.uuid, actor) }
+            "REVOKE", "REVOKE_SPONSORSHIP" -> host.adminRevoke(target.uuid, actor)
 
-            "GRADUATE", "FORCE_GRADUATE" -> runOnMainThread { service.forceGraduate(target.uuid, actor) }
+            "GRADUATE", "FORCE_GRADUATE" -> host.forceGraduate(target.uuid, actor)
 
             "CHANGE_SPONSOR" -> {
                 val newSponsor = body.string("newSponsor")?.trim().orEmpty()
                 if (newSponsor.isEmpty()) return ctx.sendError(400, "newSponsor is required.")
-                runOnMainThread { service.adminChangeSponsor(target.uuid, newSponsor, actor) }
+                host.adminChangeSponsor(target.uuid, newSponsor, actor)
             }
 
-            else -> return ctx.sendError(400, "Unknown action '$action'. Use PENALIZE, SET_SCORE, REVOKE_SPONSORSHIP, FORCE_GRADUATE, CHANGE_SPONSOR or CANCEL_REFERRAL.")
+            else -> return ctx.sendError(
+                400,
+                "Unknown action '$action'. Use PENALIZE, SET_SCORE, REVOKE_SPONSORSHIP, FORCE_GRADUATE, CHANGE_SPONSOR or CANCEL_REFERRAL."
+            )
         }
         respondAction(ctx, result)
     }
@@ -694,59 +794,22 @@ class WebServerManager(
         ctx.sendJson(mapOf("success" to result.success, "message" to result.message), if (result.success) 200 else 409)
     }
 
-    /** Executes [block] on the main server thread and waits (bounded) for its result. */
-    private fun runOnMainThread(block: () -> ActionResult): ActionResult {
-        if (!plugin.isEnabled) return ActionResult.fail("Server is shutting down.")
-        return try {
-            Bukkit.getScheduler().callSyncMethod(plugin) { block() }.get(10, TimeUnit.SECONDS)
-        } catch (_: TimeoutException) {
-            ActionResult.fail("The server did not respond in time (is it lagging?). The action may still apply.")
-        } catch (e: Exception) {
-            plugin.logger.warning("Admin action failed: ${e.message}")
-            ActionResult.fail("Action failed: ${e.cause?.message ?: e.message}")
-        }
-    }
-
     // ------------------------------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------------------------------
 
-    /** A referral may be a generated code or, as a convenience, the sponsor's username. */
+    /** A referral may be a generated code or, as a convenience, the sponsor's username (Java or Bedrock). */
     private fun resolveReferrer(raw: String): TrustProfile? {
         if (raw.isBlank() || raw.length > 32) return null
         db.getReferralCodeOwner(raw)?.let { owner -> db.getProfile(owner)?.let { return it } }
-        return if (USERNAME_REGEX.matches(raw)) db.getProfileByName(raw) else null
-    }
-
-    private sealed interface MojangLookup {
-        data class Found(val uuid: UUID, val name: String) : MojangLookup
-        data object NotFound : MojangLookup
-        data object Unavailable : MojangLookup
-    }
-
-    private fun lookupMojang(username: String): MojangLookup {
-        return try {
-            val request = HttpRequest.newBuilder(
-                URI.create("https://api.mojang.com/users/profiles/minecraft/" + URLEncoder.encode(username, StandardCharsets.UTF_8))
-            ).timeout(Duration.ofSeconds(5)).GET().build()
-            val response = httpClient.send(request, HttpResponse.BodyHandlers.ofString())
-            when (response.statusCode()) {
-                200 -> {
-                    val json = JsonParser.parseString(response.body()).asJsonObject
-                    val id = json.get("id").asString
-                    val dashed = "${id.substring(0, 8)}-${id.substring(8, 12)}-${id.substring(12, 16)}-${id.substring(16, 20)}-${id.substring(20)}"
-                    MojangLookup.Found(UUID.fromString(dashed), json.get("name").asString)
-                }
-                204, 404 -> MojangLookup.NotFound
-                else -> MojangLookup.Unavailable
-            }
-        } catch (e: Exception) {
-            MojangLookup.Unavailable
-        }
+        val prefix = host.bedrockPrefix
+        return if (BedrockUtil.isValidAnyUsername(raw, prefix)) {
+            db.getProfileByName(raw, host.candidateNames(raw))
+        } else null
     }
 
     private fun clientIp(ctx: Context): String {
-        if (config.getBoolean("web.trust-proxy-headers", false)) {
+        if (host.trustProxyHeaders) {
             ctx.header("X-Forwarded-For")?.split(',')?.firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
         }
         return ctx.ip()
@@ -802,9 +865,40 @@ class WebServerManager(
         }
     }
 
+    sealed interface MojangLookup {
+        data class Found(val uuid: UUID, val name: String) : MojangLookup
+        data object NotFound : MojangLookup
+        data object Unavailable : MojangLookup
+    }
+
     companion object {
         const val DEFAULT_TOKEN_PLACEHOLDER = "CHANGE_ME"
         private val USERNAME_REGEX = Regex("^[A-Za-z0-9_]{3,16}$")
         private val DISCORD_REGEX = Regex("^[A-Za-z0-9_.#\\- ]{2,64}$")
+        private val SKIN_TEXTURE_REGEX = Regex("^[A-Fa-f0-9]{16,128}$")
+        private val sharedHttpClient: HttpClient = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(5))
+            .build()
+
+        fun lookupMojangAccount(username: String): MojangLookup {
+            return try {
+                val request = HttpRequest.newBuilder(
+                    URI.create("https://api.mojang.com/users/profiles/minecraft/" + URLEncoder.encode(username, StandardCharsets.UTF_8))
+                ).timeout(Duration.ofSeconds(5)).GET().build()
+                val response = sharedHttpClient.send(request, HttpResponse.BodyHandlers.ofString())
+                when (response.statusCode()) {
+                    200 -> {
+                        val json = JsonParser.parseString(response.body()).asJsonObject
+                        val id = json.get("id").asString
+                        val dashed = "${id.substring(0, 8)}-${id.substring(8, 12)}-${id.substring(12, 16)}-${id.substring(16, 20)}-${id.substring(20)}"
+                        MojangLookup.Found(UUID.fromString(dashed), json.get("name").asString)
+                    }
+                    204, 404 -> MojangLookup.NotFound
+                    else -> MojangLookup.Unavailable
+                }
+            } catch (_: Exception) {
+                MojangLookup.Unavailable
+            }
+        }
     }
 }

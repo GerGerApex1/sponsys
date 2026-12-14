@@ -8,6 +8,10 @@ javalin = "6.7.0"
 placeholderapi = "2.11.6"
 luckperms = "5.4"
 velocity-api = "3.4.0-SNAPSHOT"
+geyser-api = "2.12.1-SNAPSHOT"
+floodgate-api = "2.2.5-SNAPSHOT"
+sqlite-jdbc = "3.49.1.0"
+mysql-connector = "9.2.0"
 
 shadow = "9.6.1"
 run-task = "3.1.0"
@@ -19,6 +23,10 @@ javalin = { module = "io.javalin:javalin", version.ref = "javalin" }
 placeholderapi = { module = "me.clip:placeholderapi", version.ref = "placeholderapi" }
 luckperms = { module = "net.luckperms:api", version.ref = "luckperms" }
 velocity-api = { module = "com.velocitypowered:velocity-api", version.ref = "velocity-api" }
+geyser-api = { module = "org.geysermc.geyser:api", version.ref = "geyser-api" }
+floodgate-api = { module = "org.geysermc.floodgate:api", version.ref = "floodgate-api" }
+sqlite-jdbc = { module = "org.xerial:sqlite-jdbc", version.ref = "sqlite-jdbc" }
+mysql-connector = { module = "com.mysql:mysql-connector-j", version.ref = "mysql-connector" }
 
 [plugins]
 shadow = { id = "com.gradleup.shadow", version.ref = "shadow" }

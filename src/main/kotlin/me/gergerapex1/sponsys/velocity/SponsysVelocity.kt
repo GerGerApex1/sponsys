@@ -1,5 +1,6 @@
 package me.gergerapex1.sponsys.velocity
 
+import com.google.common.io.ByteArrayDataOutput
 import com.google.common.io.ByteStreams
 import com.google.gson.JsonParser
 import com.google.inject.Inject
@@ -20,6 +21,14 @@ import com.velocitypowered.api.proxy.ServerConnection
 import com.velocitypowered.api.proxy.messages.MinecraftChannelIdentifier
 import com.velocitypowered.api.proxy.server.RegisteredServer
 import com.velocitypowered.api.scheduler.ScheduledTask
+import me.gergerapex1.sponsys.database.DatabaseConfig
+import me.gergerapex1.sponsys.database.DatabaseConnector
+import me.gergerapex1.sponsys.database.DatabaseMethod
+import me.gergerapex1.sponsys.database.DatabaseManager
+import me.gergerapex1.sponsys.hook.geyser.BedrockUtil
+import me.gergerapex1.sponsys.hook.geyser.GeyserGlobalApi
+import me.gergerapex1.sponsys.service.PenaltySeverity
+import me.gergerapex1.sponsys.web.WebServerManager
 import net.kyori.adventure.text.Component
 import net.kyori.adventure.text.minimessage.MiniMessage
 import net.kyori.adventure.text.minimessage.tag.resolver.Placeholder
@@ -64,6 +73,12 @@ class SponsysVelocity @Inject constructor(
         .build()
 
     val config = VelocityConfig(dataDirectory, logger)
+    val geyserHook = VelocityGeyserHook(proxy, config, logger)
+
+    var db: DatabaseManager? = null
+        private set
+    var web: WebServerManager? = null
+        private set
 
     /** Players currently held in Limbo waiting to be whitelisted -> timestamp (ms) when they entered Limbo. */
     private val limboPlayers = ConcurrentHashMap<UUID, Long>()
@@ -88,10 +103,12 @@ class SponsysVelocity @Inject constructor(
 
     private var pollTask: ScheduledTask? = null
     private var reminderTask: ScheduledTask? = null
+    private var expiryTask: ScheduledTask? = null
 
     @Subscribe
     fun onProxyInitialize(event: ProxyInitializeEvent) {
         config.load()
+        geyserHook.initialize()
         proxy.channelRegistrar.register(CHANNEL)
 
         val cmdMeta = proxy.commandManager.metaBuilder("sponsysvelocity")
@@ -102,8 +119,9 @@ class SponsysVelocity @Inject constructor(
 
         val main = resolveMainServer()?.serverInfo?.name ?: "${config.mainServer} (not found yet)"
         val limbo = resolveLimboServer()?.serverInfo?.name ?: "${config.limboServer} (not found yet)"
-        logger.info("SponSys Velocity support enabled! Main server: '$main', Limbo server: '$limbo', Mode: ${config.checkMode}")
+        logger.info("SponSys Velocity support enabled! Main server: '$main', Limbo server: '$limbo', Mode: ${effectiveCheckModeLabel()}")
 
+        startDatabaseAndWeb()
         startTasks()
         verifyApiOnStartupAsync()
     }
@@ -111,6 +129,8 @@ class SponsysVelocity @Inject constructor(
     @Subscribe
     fun onProxyShutdown(event: ProxyShutdownEvent) {
         stopTasks()
+        stopDatabaseAndWeb()
+        geyserHook.shutdown()
         proxy.channelRegistrar.unregister(CHANNEL)
         limboPlayers.clear()
         whitelistCache.clear()
@@ -118,11 +138,99 @@ class SponsysVelocity @Inject constructor(
 
     fun reload() {
         stopTasks()
+        stopDatabaseAndWeb()
         whitelistCache.clear()
         config.load()
+        geyserHook.initialize()
+        startDatabaseAndWeb()
         startTasks()
         verifyApiOnStartupAsync()
     }
+
+    private fun startDatabaseAndWeb() {
+        if (config.shouldRunWebServerOnVelocity) {
+            val manager = DatabaseManager(buildVelocityDatabaseConfig(requireWritable = true)).apply { initialize() }
+            db = manager
+            web = WebServerManager(VelocityWebHost(this, manager)).also { it.start() }
+            apiConnected = manager.isConnected
+            lastApiError = if (manager.isConnected) null else "Database connection failed"
+
+            expiryTask = proxy.scheduler.buildTask(this, Runnable {
+                val expired = runCatching { manager.expireOldReferrals(config.referralExpiryDays) }.getOrDefault(0)
+                if (expired > 0) logger.info("Expired $expired unredeemed web referral(s).")
+            }).delay(10L, TimeUnit.MINUTES)
+                .repeat(10L, TimeUnit.MINUTES)
+                .schedule()
+        } else {
+            if (config.webEnabled) {
+                logger.info(
+                    "Web server is configured to run on '${config.webHostOn}' (web.host-on=${config.webHostOn}); " +
+                            "skipping web server startup on Velocity."
+                )
+            }
+            if (config.checkMode == "DATABASE" || config.checkMode == "DB") {
+                val dbCfg = buildVelocityDatabaseConfig(requireWritable = false)
+                if (dbCfg.mysqlUrl.isNotBlank() || dbCfg.sqliteFileOverride?.isFile == true) {
+                    db = DatabaseManager(dbCfg).apply { initialize() }
+                }
+            }
+        }
+    }
+
+    private fun stopDatabaseAndWeb() {
+        expiryTask?.cancel()
+        expiryTask = null
+        web?.stop()
+        web = null
+        db?.close()
+        db = null
+    }
+
+    private fun buildVelocityDatabaseConfig(requireWritable: Boolean): DatabaseConfig {
+        val mysqlUrl = config.dbUrl.trim()
+        val sqliteOverride: File? = if (mysqlUrl.isBlank()) {
+            resolveVelocitySqliteFile(requireWritable)
+        } else {
+            null
+        }
+        return DatabaseConfig(
+            dataFolder = dataDirectory.toFile(),
+            sqliteFileOverride = sqliteOverride,
+            mysqlUrl = mysqlUrl,
+            mysqlUsername = config.dbUsername,
+            mysqlPassword = config.dbPassword,
+            logInfo = { logger.info(it) },
+            logError = { logger.error(it) }
+        )
+    }
+
+    private fun resolveVelocitySqliteFile(requireWritable: Boolean): File? {
+        val raw = config.sqliteFile.trim()
+        if (raw.isNotEmpty()) {
+            val rawFile = File(raw)
+            val candidate = (if (rawFile.isAbsolute) rawFile else dataDirectory.resolve(raw).toFile())
+                .let { runCatching { it.canonicalFile }.getOrDefault(it.absoluteFile) }
+
+            if (candidate.isFile) return candidate
+            if (requireWritable && (candidate.parentFile?.isDirectory == true || candidate.parentFile?.parentFile?.isDirectory == true)) {
+                return candidate
+            }
+        }
+
+        if (!requireWritable) return null
+
+        val localFallback = dataDirectory.resolve("trustData.db").toFile()
+        if (raw.isNotEmpty()) {
+            logger.warn(
+                "Shared SQLite path '$raw' was not found; using '${localFallback.absolutePath}'. " +
+                        "Make sure Paper and Velocity share a MySQL database (settings.database.url) or point velocity.database.sqlite-file to Paper's trustData.db!"
+            )
+        }
+        return localFallback
+    }
+
+    private fun effectiveCheckModeLabel(): String =
+        if (config.shouldRunWebServerOnVelocity) "LOCAL_WEB_DB" else config.checkMode
 
     private fun startTasks() {
         if (!config.enabled) return
@@ -130,7 +238,7 @@ class SponsysVelocity @Inject constructor(
         // Task 1: Periodically poll whitelist status for players currently in Limbo (and retry API connection if offline)
         pollTask = proxy.scheduler.buildTask(this, Runnable {
             try {
-                if (!apiConnected && config.checkMode != "DATABASE" && config.checkMode != "DB") {
+                if (!config.shouldRunWebServerOnVelocity && !apiConnected && config.checkMode != "DATABASE" && config.checkMode != "DB") {
                     verifyApiConnection(isStartup = false)
                 }
                 checkLimboPlayersAndTransfer()
@@ -413,6 +521,36 @@ class SponsysVelocity @Inject constructor(
         if (config.limboActionbar.isNotBlank()) {
             player.sendActionBar(formatMessage(config.limboActionbar, player.username))
         }
+        if (geyserHook.shouldShowLimboForm(player)) {
+            val uuid = player.uniqueId
+            // Delay slightly so the Bedrock client finishes loading into the Limbo dimension before showing the form.
+            proxy.scheduler.buildTask(this, Runnable {
+                val online = proxy.getPlayer(uuid).orElse(null) ?: return@Runnable
+                if (!online.isActive || !limboPlayers.containsKey(uuid)) return@Runnable
+                showBedrockLimboForm(online, statusNote = null)
+            }).delay(1L, TimeUnit.SECONDS).schedule()
+        }
+    }
+
+    private fun showBedrockLimboForm(player: Player, statusNote: String?) {
+        val mainName = resolveMainServer()?.serverInfo?.name ?: config.mainServer
+        val url = effectivePublicUrl()
+        val uuid = player.uniqueId
+        geyserHook.sendLimboForm(player, mainName, url, statusNote) {
+            proxy.scheduler.buildTask(this, Runnable {
+                val online = proxy.getPlayer(uuid).orElse(null) ?: return@Runnable
+                if (!online.isActive) return@Runnable
+                val whitelisted = isWhitelisted(online.uniqueId, online.username, bypassCache = true)
+                if (whitelisted) {
+                    transferFromLimboToMain(online)
+                } else {
+                    showBedrockLimboForm(
+                        online,
+                        statusNote = "§cNot whitelisted yet! §7Please finish registering on the website and tap again."
+                    )
+                }
+            }).schedule()
+        }
     }
 
     private fun showLimboTitle(player: Player) {
@@ -504,7 +642,7 @@ class SponsysVelocity @Inject constructor(
     }
 
     private fun verifyApiOnStartupAsync() {
-        if (!config.enabled || config.checkMode == "DATABASE" || config.checkMode == "DB") return
+        if (!config.enabled || config.shouldRunWebServerOnVelocity || config.checkMode == "DATABASE" || config.checkMode == "DB") return
         val parsedUri = validateApiUrlSyntax(config.apiUrl)
         if (parsedUri == null) {
             apiConnected = false
@@ -626,10 +764,17 @@ class SponsysVelocity @Inject constructor(
             }
         }
 
-        val mode = config.checkMode
-        val result: Boolean = when (mode) {
-            "DATABASE", "DB" -> checkViaDatabase(uuid, username) ?: checkViaApi(uuid, username) ?: false
-            else -> checkViaApi(uuid, username) ?: checkViaDatabase(uuid, username) ?: false
+        val result: Boolean = if (config.shouldRunWebServerOnVelocity) {
+            if (!config.whitelistEnabled) {
+                true
+            } else {
+                checkViaDatabase(uuid, username) ?: false
+            }
+        } else {
+            when (config.checkMode) {
+                "DATABASE", "DB" -> checkViaDatabase(uuid, username) ?: checkViaApi(uuid, username) ?: false
+                else -> checkViaApi(uuid, username) ?: checkViaDatabase(uuid, username) ?: false
+            }
         }
 
         whitelistCache[uuid] = CachedWhitelist(result, now)
@@ -689,32 +834,45 @@ class SponsysVelocity @Inject constructor(
     }
 
     private fun checkViaDatabase(uuid: UUID, username: String): Boolean? {
-        val jdbcUrl: String
-        val isMysql: Boolean
-
-        if (config.dbUrl.isNotBlank()) {
-            jdbcUrl = config.dbUrl
-            isMysql = true
-        } else {
-            val resolvedFile = resolveSqliteFile() ?: return null
-            jdbcUrl = "jdbc:sqlite:${resolvedFile.absolutePath}"
-            isMysql = false
+        val managedDb = db
+        if (managedDb != null && managedDb.isConnected) {
+            return runCatching {
+                managedDb.isWhitelisted(uuid, username, geyserHook.candidateNames(username))
+            }.getOrNull()
         }
 
-        return try {
-            val conn = if (isMysql) {
-                DriverManager.getConnection(jdbcUrl, config.dbUsername, config.dbPassword)
-            } else {
-                DriverManager.getConnection(jdbcUrl)
-            }
+        val isMysql = config.dbUrl.isNotBlank()
+        val sqliteFile = if (!isMysql) resolveSqliteFile() ?: return null else null
+        val connector = DatabaseConnector(
+            DatabaseConfig(
+                dataFolder = dataDirectory.toFile(),
+                sqliteFileOverride = sqliteFile,
+                mysqlUrl = config.dbUrl,
+                mysqlUsername = config.dbUsername,
+                mysqlPassword = config.dbPassword,
+                logInfo = {},
+                logError = {}
+            )
+        )
 
+        return try {
+            val conn = connector.connect(if (isMysql) DatabaseMethod.MYSQL else DatabaseMethod.SQLITE) ?: return null
             conn.use { c ->
                 val uuidStr = uuid.toString()
-                val ciCompare = if (isMysql) "LOWER(username) = LOWER(?)" else "username COLLATE NOCASE = ?"
+                val candidates = geyserHook.candidateNames(username)
+                    .ifEmpty { listOf(username) }
+                val placeholders = candidates.joinToString(", ") {
+                    if (isMysql) "LOWER(?)" else "?"
+                }
+                val nameClause = if (isMysql) {
+                    "LOWER(username) IN ($placeholders)"
+                } else {
+                    "username COLLATE NOCASE IN ($placeholders)"
+                }
 
-                c.prepareStatement("SELECT 1 FROM whitelist WHERE uuid = ? OR $ciCompare LIMIT 1").use { ps ->
+                c.prepareStatement("SELECT 1 FROM whitelist WHERE uuid = ? OR $nameClause LIMIT 1").use { ps ->
                     ps.setString(1, uuidStr)
-                    ps.setString(2, username)
+                    candidates.forEachIndexed { idx, name -> ps.setString(idx + 2, name) }
                     ps.executeQuery().use { rs -> if (rs.next()) return true }
                 }
 
@@ -748,6 +906,11 @@ class SponsysVelocity @Inject constructor(
         }
         if (username.isNotBlank()) {
             proxy.getPlayer(username).orElse(null)?.let { return it }
+            val candidates = geyserHook.candidateNames(username).mapTo(HashSet()) { it.lowercase() }
+            proxy.allPlayers.firstOrNull { p ->
+                p.username.lowercase() in candidates ||
+                        geyserHook.getBedrockGamertag(p.uniqueId, p.username).lowercase() in candidates
+            }?.let { return it }
         }
         return null
     }
@@ -779,7 +942,95 @@ class SponsysVelocity @Inject constructor(
         return resolvedMain != null && resolvedMain.serverInfo.name.equals(name, ignoreCase = true)
     }
 
+    internal fun findPlayerOnProxy(uuid: UUID?, username: String): Player? = findOnlinePlayer(uuid, username)
+
+    internal fun effectivePublicUrlForWeb(): String {
+        if (config.publicUrl.isNotBlank()) return config.publicUrl
+        if (config.webPublicUrl.isNotBlank()) return config.webPublicUrl
+        val host = config.webHost.takeIf { it != "0.0.0.0" } ?: "localhost"
+        return "http://$host:${config.webPort}"
+    }
+
+    internal fun onWebWhitelistAdded(
+        uuid: UUID,
+        resolvedName: String,
+        sponsorUuid: UUID?,
+        syncNativeWhitelist: Boolean
+    ) {
+        val now = System.currentTimeMillis()
+        whitelistCache[uuid] = CachedWhitelist(true, now)
+        sendBackendSync("WEB_SYNC_WHITELIST_ADD") { out ->
+            out.writeUTF(uuid.toString())
+            out.writeUTF(resolvedName)
+            out.writeUTF(sponsorUuid?.toString().orEmpty())
+            out.writeBoolean(syncNativeWhitelist)
+        }
+        val online = findOnlinePlayer(uuid, resolvedName) ?: return
+        whitelistCache[online.uniqueId] = CachedWhitelist(true, now)
+        transferFromLimboToMain(online)
+    }
+
+    internal fun onWebWhitelistRemoved(uuid: UUID, username: String) {
+        val now = System.currentTimeMillis()
+        whitelistCache[uuid] = CachedWhitelist(false, now)
+        sendBackendSync("WEB_SYNC_WHITELIST_REMOVE") { out ->
+            out.writeUTF(uuid.toString())
+            out.writeUTF(username)
+        }
+        val online = findOnlinePlayer(uuid, username) ?: return
+        whitelistCache[online.uniqueId] = CachedWhitelist(false, now)
+        if (resolveLimboServer() != null) {
+            movePlayerToLimbo(online)
+        } else {
+            online.disconnect(mm.deserialize("<red>You have been removed from the whitelist.</red>"))
+        }
+    }
+
+    internal fun syncBackendTrustChanged(
+        uuids: List<UUID>,
+        cmdKey: String = "",
+        targetName: String = ""
+    ): Boolean = sendBackendSync("WEB_SYNC_TRUST_CHANGED") { out ->
+        out.writeInt(uuids.size)
+        uuids.forEach { out.writeUTF(it.toString()) }
+        out.writeUTF(cmdKey)
+        out.writeUTF(targetName)
+    }
+
+    internal fun syncBackendEnforcePenalty(
+        offenderUuid: UUID,
+        severity: PenaltySeverity,
+        reason: String,
+        sponsorName: String?,
+        sponsorUuid: UUID?,
+        actor: String
+    ): Boolean = sendBackendSync("WEB_SYNC_ENFORCE_PENALTY") { out ->
+        out.writeUTF(offenderUuid.toString())
+        out.writeUTF(severity.name)
+        out.writeUTF(reason)
+        out.writeUTF(sponsorName.orEmpty())
+        out.writeUTF(sponsorUuid?.toString().orEmpty())
+        out.writeUTF(actor)
+    }
+
+    private fun sendBackendSync(subChannelAction: String, writer: (ByteArrayDataOutput) -> Unit): Boolean {
+        val backendServer = resolveMainServer()?.takeIf { it.playersConnected.isNotEmpty() }
+            ?: proxy.allServers.firstOrNull { isProtectedServer(it) && it.playersConnected.isNotEmpty() }
+            ?: return false
+
+        return try {
+            val out = ByteStreams.newDataOutput()
+            out.writeUTF(subChannelAction)
+            writer(out)
+            backendServer.sendPluginMessage(CHANNEL, out.toByteArray())
+        } catch (t: Throwable) {
+            logger.warn("Failed to send $subChannelAction sync packet to '${backendServer.serverInfo.name}': ${t.message}")
+            false
+        }
+    }
+
     private fun effectivePublicUrl(): String {
+        if (config.shouldRunWebServerOnVelocity) return effectivePublicUrlForWeb()
         if (discoveredPublicUrl.isNotBlank()) return discoveredPublicUrl
         if (config.publicUrl.isNotBlank()) return config.publicUrl
         return config.apiUrl
@@ -829,11 +1080,28 @@ class SponsysVelocity @Inject constructor(
                         source.sendMessage(mm.deserialize("<red>Usage: /vtrust check <player></red>"))
                         return
                     }
-                    val targetName = args[1]
-                    val online = proxy.getPlayer(targetName).orElse(null)
-                    val uuid = online?.uniqueId ?: UUID.nameUUIDFromBytes("OfflinePlayer:$targetName".toByteArray(StandardCharsets.UTF_8))
-                    val name = online?.username ?: targetName
+                    val targetName = args.drop(1).joinToString(" ")
+                    val online = findOnlinePlayer(null, targetName)
                     proxy.scheduler.buildTask(this@SponsysVelocity, Runnable {
+                        val (uuid, name) = if (online != null) {
+                            online.uniqueId to online.username
+                        } else if (geyserHook.isBedrockInput(targetName) && config.geyserXboxLookup) {
+                            val (withoutTag, _) = BedrockUtil.stripPlatformTag(targetName)
+                            val cleanGt = BedrockUtil.stripPrefix(withoutTag, geyserHook.usernamePrefix)
+                            when (val xuidLookup = GeyserGlobalApi.lookupXuid(cleanGt)) {
+                                is GeyserGlobalApi.XuidLookup.Found -> {
+                                    BedrockUtil.floodgateUuidFromXuid(xuidLookup.xuid) to
+                                            BedrockUtil.formatBedrockJavaUsername(
+                                                xuidLookup.gamertag,
+                                                geyserHook.usernamePrefix,
+                                                geyserHook.replaceSpaces
+                                            )
+                                }
+                                else -> UUID.nameUUIDFromBytes("OfflinePlayer:$targetName".toByteArray(StandardCharsets.UTF_8)) to targetName
+                            }
+                        } else {
+                            UUID.nameUUIDFromBytes("OfflinePlayer:$targetName".toByteArray(StandardCharsets.UTF_8)) to targetName
+                        }
                         val whitelisted = isWhitelisted(uuid, name, bypassCache = true)
                         val state = if (whitelisted) "<green>WHITELISTED</green>" else "<red>NOT WHITELISTED</red>"
                         source.sendMessage(mm.deserialize("<gold>[SponSys Velocity]</gold> <yellow>$name</yellow>: $state"))
@@ -881,24 +1149,47 @@ class SponsysVelocity @Inject constructor(
 
         private fun sendStatus(source: com.velocitypowered.api.command.CommandSource) {
             proxy.scheduler.buildTask(this@SponsysVelocity, Runnable {
-                if (config.checkMode != "DATABASE" && config.checkMode != "DB") {
+                val hostingWebLocally = config.shouldRunWebServerOnVelocity
+                if (!hostingWebLocally && config.checkMode != "DATABASE" && config.checkMode != "DB") {
                     verifyApiConnection(isStartup = false)
                 }
                 val main = resolveMainServer()?.serverInfo?.name ?: "<red>NOT FOUND (${config.mainServer})</red>"
                 val limbo = resolveLimboServer()?.serverInfo?.name ?: "<red>NOT FOUND (${config.limboServer})</red>"
                 val waitingCount = limboPlayers.size
-                val apiState = if (apiConnected) {
-                    "<green><bold>CONNECTED</bold></green>"
-                } else {
-                    "<red><bold>DISCONNECTED</bold> (${lastApiError ?: "Unreachable"})</red>"
+                val webServerState = when {
+                    !config.webEnabled -> "<red>DISABLED</red>"
+                    hostingWebLocally && web?.isRunning == true ->
+                        "<green><bold>RUNNING ON VELOCITY</bold></green> <dark_gray>(http://${config.webHost}:${config.webPort})</dark_gray>"
+                    hostingWebLocally ->
+                        "<red><bold>FAILED TO START ON VELOCITY</bold></red> <dark_gray>(${config.webHost}:${config.webPort})</dark_gray>"
+                    else ->
+                        "<yellow>HOSTED ON ${config.webHostOn}</yellow>"
+                }
+                val apiState = when {
+                    hostingWebLocally -> if (db?.isConnected == true) {
+                        "<green><bold>LOCAL DB CONNECTED</bold></green>"
+                    } else {
+                        "<red><bold>LOCAL DB ERROR</bold></red>"
+                    }
+                    apiConnected -> "<green><bold>CONNECTED</bold></green>"
+                    else -> "<red><bold>DISCONNECTED</bold> (${lastApiError ?: "Unreachable"})</red>"
                 }
                 source.sendMessage(mm.deserialize("<gold><bold>SponSys Velocity Status:</bold></gold>"))
                 source.sendMessage(mm.deserialize("<gray>Enabled:</gray> " + if (config.enabled) "<green>YES</green>" else "<red>NO</red>"))
                 source.sendMessage(mm.deserialize("<gray>Main Server:</gray> <aqua>$main</aqua>"))
                 source.sendMessage(mm.deserialize("<gray>Limbo Server:</gray> <aqua>$limbo</aqua>"))
-                source.sendMessage(mm.deserialize("<gray>Check Mode:</gray> <yellow>${config.checkMode}</yellow> <dark_gray>(${config.apiUrl})</dark_gray>"))
-                source.sendMessage(mm.deserialize("<gray>API Connection:</gray> $apiState"))
+                source.sendMessage(mm.deserialize("<gray>Web Server:</gray> $webServerState"))
+                source.sendMessage(mm.deserialize("<gray>Check Mode:</gray> <yellow>${effectiveCheckModeLabel()}</yellow>" + if (!hostingWebLocally) " <dark_gray>(${config.apiUrl})</dark_gray>" else ""))
+                source.sendMessage(mm.deserialize("<gray>Data / API Source:</gray> $apiState"))
                 source.sendMessage(mm.deserialize("<gray>Public URL:</gray> <aqua>${effectivePublicUrl()}</aqua>"))
+                val geyserState = when {
+                    !geyserHook.isEnabled -> "<red>DISABLED</red>"
+                    geyserHook.isFloodgateHooked && geyserHook.isGeyserHooked -> "<green>Geyser + Floodgate</green> <dark_gray>(prefix='${geyserHook.usernamePrefix}')</dark_gray>"
+                    geyserHook.isFloodgateHooked -> "<green>Floodgate</green> <dark_gray>(prefix='${geyserHook.usernamePrefix}')</dark_gray>"
+                    geyserHook.isGeyserHooked -> "<green>Geyser</green> <dark_gray>(prefix='${geyserHook.usernamePrefix}')</dark_gray>"
+                    else -> "<yellow>Prefix/API Mode</yellow> <dark_gray>(prefix='${geyserHook.usernamePrefix}')</dark_gray>"
+                }
+                source.sendMessage(mm.deserialize("<gray>GeyserMC / Bedrock:</gray> $geyserState"))
                 source.sendMessage(mm.deserialize("<gray>Players Waiting in Limbo:</gray> <yellow>$waitingCount</yellow>"))
             }).schedule()
         }
